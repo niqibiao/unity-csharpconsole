@@ -30,9 +30,16 @@ namespace Zh1Zh1.CSharpConsole.Service.Endpoints
                 var runtimeDllPath = !string.IsNullOrEmpty(req.runtimeDllPath)
                     ? req.runtimeDllPath
                     : _dependencies.FindRuntimeCompileSet(req.uuid);
-                IREPLCompiler compiler = runtimeDllPath != null
-                    ? _dependencies.FetchRuntimeReplCompiler(req.uuid, runtimeDllPath)
-                    : _dependencies.FetchEditorReplCompiler(req.uuid);
+
+                using var compilerLease = runtimeDllPath != null
+                    ? _dependencies.BorrowRuntimeReplCompiler?.Invoke(req.uuid, runtimeDllPath)
+                    : _dependencies.BorrowEditorReplCompiler?.Invoke(req.uuid);
+
+                var compiler = compilerLease != null
+                    ? compilerLease.Compiler
+                    : (runtimeDllPath != null
+                        ? _dependencies.FetchRuntimeReplCompiler(req.uuid, runtimeDllPath)
+                        : _dependencies.FetchEditorReplCompiler(req.uuid));
 
                 if (compiler is IREPLCompletionProvider completionProvider)
                 {
@@ -79,6 +86,5 @@ namespace Zh1Zh1.CSharpConsole.Service.Endpoints
                 JsonUtility.ToJson(responseData));
             await _dependencies.WriteEnvelopeResponseAsync(context, envelope, "Completion");
         }
-
     }
 }

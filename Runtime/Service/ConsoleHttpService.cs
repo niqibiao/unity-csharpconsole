@@ -30,6 +30,9 @@ namespace Zh1Zh1.CSharpConsole.Service
         private static Func<IREPLCompiler> s_EditorREPLCompilerGenerator;
         private static Func<IREPLExecutor> s_RuntimeREPLExecutorGenerator;
         private static Func<string, IREPLCompiler> s_RuntimeREPLCompilerGenerator;
+        private static Action s_OnClearSessionCaches;
+        private static Func<string, string, string, (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice)> s_StatelessEditorCompiler;
+        private static Func<string, string, string, string, (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice)> s_StatelessRuntimeCompiler;
 
         private static HttpListener s_Listener;
         private static bool s_Initialized;
@@ -61,7 +64,9 @@ namespace Zh1Zh1.CSharpConsole.Service
                 WriteEnvelopeResponseAsync,
                 sessionId => s_ReplServiceRegistry.FetchEditorREPLCompiler(sessionId, s_EditorREPLCompilerGenerator),
                 (sessionId, runtimeDllPath) => s_ReplServiceRegistry.FetchRuntimeREPLCompiler(sessionId, runtimeDllPath, s_RuntimeREPLCompilerGenerator),
-                s_ReplServiceRegistry.FindRuntimeCompileSet);
+                s_ReplServiceRegistry.FindRuntimeCompileSet,
+                sessionId => s_ReplServiceRegistry.BorrowEditorREPLCompiler(sessionId, s_EditorREPLCompilerGenerator),
+                (sessionId, runtimeDllPath) => s_ReplServiceRegistry.BorrowRuntimeREPLCompiler(sessionId, runtimeDllPath, s_RuntimeREPLCompilerGenerator));
             s_HealthEndpointHandler ??= new HealthEndpointHandler(s_Dependencies);
             s_CommandEndpointHandler ??= new CommandEndpointHandler(s_Dependencies);
             s_BatchEndpointHandler ??= new BatchEndpointHandler(s_Dependencies);
@@ -71,7 +76,13 @@ namespace Zh1Zh1.CSharpConsole.Service
 #endif
         }
 
-        public static void InitializeForEditor( Func<IREPLCompiler> editorCompilerGenerator, Func<IREPLExecutor> editorExecutorGenerator, Func<string, IREPLCompiler> runtimeCompilerGenerator)
+        public static void InitializeForEditor(
+            Func<IREPLCompiler> editorCompilerGenerator,
+            Func<IREPLExecutor> editorExecutorGenerator,
+            Func<string, IREPLCompiler> runtimeCompilerGenerator,
+            Action onClearSessionCaches = null,
+            Func<string, string, string, (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice)> statelessEditorCompiler = null,
+            Func<string, string, string, string, (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice)> statelessRuntimeCompiler = null)
         {
 #if UNITY_EDITOR
             MainThreadRequestRunner.InitializeEditor();
@@ -79,6 +90,9 @@ namespace Zh1Zh1.CSharpConsole.Service
             s_EditorREPLCompilerGenerator = editorCompilerGenerator ?? throw new ArgumentNullException(nameof(editorCompilerGenerator));
             s_EditorREPLExecutorGenerator = editorExecutorGenerator ?? throw new ArgumentNullException(nameof(editorExecutorGenerator));
             s_RuntimeREPLCompilerGenerator = runtimeCompilerGenerator ?? throw new ArgumentNullException(nameof(runtimeCompilerGenerator));
+            s_OnClearSessionCaches = onClearSessionCaches;
+            s_StatelessEditorCompiler = statelessEditorCompiler;
+            s_StatelessRuntimeCompiler = statelessRuntimeCompiler;
             CompileSetStore.Initialize(Directory.GetParent(Application.dataPath).FullName);
             InitializeInternal();
 #else
@@ -421,9 +435,50 @@ namespace Zh1Zh1.CSharpConsole.Service
             return s_ReplServiceRegistry.ResetSessionState(sessionId);
         }
 
-        private static void ClearSessionState()
+        internal static void ClearSessionState()
         {
             s_ReplServiceRegistry.ClearAll();
+            s_OnClearSessionCaches?.Invoke();
+        }
+
+        private static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileEditorStatelessInternal(string code, string defines, string defaultUsing)
+        {
+            if (s_StatelessEditorCompiler != null)
+            {
+                return s_StatelessEditorCompiler(code, defines, defaultUsing);
+            }
+
+            var transientCompiler = s_EditorREPLCompilerGenerator();
+            try
+            {
+                var (bytes, cls, err) = transientCompiler.Compile(code, defines, defaultUsing);
+                var notice = ConsumeCompilerNotice(transientCompiler);
+                return (bytes, cls, err, notice);
+            }
+            finally
+            {
+                (transientCompiler as IDisposable)?.Dispose();
+            }
+        }
+
+        private static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileRuntimeStatelessInternal(string runtimeDllPath, string code, string defines, string defaultUsing)
+        {
+            if (s_StatelessRuntimeCompiler != null)
+            {
+                return s_StatelessRuntimeCompiler(runtimeDllPath, code, defines, defaultUsing);
+            }
+
+            var transientCompiler = s_RuntimeREPLCompilerGenerator(runtimeDllPath);
+            try
+            {
+                var (bytes, cls, err) = transientCompiler.Compile(code, defines, defaultUsing);
+                var notice = ConsumeCompilerNotice(transientCompiler);
+                return (bytes, cls, err, notice);
+            }
+            finally
+            {
+                (transientCompiler as IDisposable)?.Dispose();
+            }
         }
 
         private static string ConsumeCompilerNotice(IREPLCompiler compiler)
@@ -460,22 +515,47 @@ namespace Zh1Zh1.CSharpConsole.Service
                 var defaultUsing = req.defaultUsing;
                 uuid = req.uuid;
                 var reset = req.reset;
-                ConsoleLog.Debug($"Editor request: codeLength={code.Length}, session={uuid}, reset={reset}");
+                var isEphemeral = req.ephemeral && !reset;
+                ConsoleLog.Debug($"Editor request: codeLength={code.Length}, session={uuid}, reset={reset}, ephemeral={isEphemeral}");
 
                 var result = await MainThreadRequestRunner.RunOnMainThreadAsync(async () =>
                 {
                     if (reset)
                     {
-                        s_ReplServiceRegistry.RemoveEditorCompiler(uuid);
-                        s_ReplServiceRegistry.RemoveExecutor(uuid);
+                        s_ReplServiceRegistry.ResetSessionState(uuid);
                         return "REPL reset";
                     }
 
-                    var compiler = s_ReplServiceRegistry.FetchEditorREPLCompiler(uuid, s_EditorREPLCompilerGenerator);
-                    var executor = s_ReplServiceRegistry.FetchExecutor(uuid, s_EditorREPLExecutorGenerator);
-                    var (assemblyBytes, scriptClassName, errorMsg) = compiler.Compile(code, defines, defaultUsing);
-                    var compilerNotice = ConsumeCompilerNotice(compiler);
+                    if (isEphemeral)
+                    {
+                        var (ephemeralBytes, ephemeralClass, ephemeralError, ephemeralNotice) =
+                            CompileEditorStatelessInternal(code, defines, defaultUsing);
+                        if (!string.IsNullOrEmpty(ephemeralError))
+                        {
+                            return $"Compile failed:\n{ephemeralError}";
+                        }
 
+                        if (ephemeralBytes == null)
+                        {
+                            return ephemeralNotice ?? "";
+                        }
+
+                        var ephemeralResult = await Executor.REPLExecutor.ExecuteEphemeralAsync(ephemeralBytes, ephemeralClass);
+                        return CombineCompilerNotice(ephemeralNotice, ephemeralResult?.ToString());
+                    }
+
+                    byte[] assemblyBytes;
+                    string scriptClassName;
+                    string errorMsg;
+                    string compilerNotice;
+                    using (var compilerLease = s_ReplServiceRegistry.BorrowEditorREPLCompiler(uuid, s_EditorREPLCompilerGenerator))
+                    {
+                        var compiler = compilerLease.Compiler;
+                        (assemblyBytes, scriptClassName, errorMsg) = compiler.Compile(code, defines, defaultUsing);
+                        compilerNotice = ConsumeCompilerNotice(compiler);
+                    }
+
+                    var executor = s_ReplServiceRegistry.FetchExecutor(uuid, s_EditorREPLExecutorGenerator);
                     if (!string.IsNullOrEmpty(errorMsg))
                     {
                         return $"Compile failed:\n{errorMsg}";
@@ -504,16 +584,58 @@ namespace Zh1Zh1.CSharpConsole.Service
         {
             var message = await ConsoleHttpServiceDependencies.ReadRequestBodyAsync(context);
             var req = JsonUtility.FromJson<EditorREPLRequest>(message);
-            var compiler = s_ReplServiceRegistry.FetchEditorREPLCompiler(req.uuid, s_EditorREPLCompilerGenerator);
-            await CompileAndRespond(context, compiler, req.content, req.defines, req.defaultUsing);
+            if (req.ephemeral && !req.reset)
+            {
+                await CompileStatelessAndRespond(context, () => CompileEditorStatelessInternal(req.content, req.defines, req.defaultUsing));
+                return;
+            }
+
+            using var compilerLease = s_ReplServiceRegistry.BorrowEditorREPLCompiler(req.uuid, s_EditorREPLCompilerGenerator);
+            await CompileAndRespond(context, compilerLease.Compiler, req.content, req.defines, req.defaultUsing);
         }
 
         private static async Task ProcessRuntimeCompileOnly(HttpListenerContext context)
         {
             var message = await ConsoleHttpServiceDependencies.ReadRequestBodyAsync(context);
             var req = JsonUtility.FromJson<CompileREPLRequest>(message);
-            var compiler = s_ReplServiceRegistry.FetchRuntimeREPLCompiler(req.uuid, req.runtimeDllPath, s_RuntimeREPLCompilerGenerator);
-            await CompileAndRespond(context, compiler, req.content, req.defines, req.defaultUsing);
+            if (req.ephemeral && !req.reset)
+            {
+                await CompileStatelessAndRespond(context, () => CompileRuntimeStatelessInternal(req.runtimeDllPath, req.content, req.defines, req.defaultUsing));
+                return;
+            }
+
+            using var compilerLease = s_ReplServiceRegistry.BorrowRuntimeREPLCompiler(req.uuid, req.runtimeDllPath, s_RuntimeREPLCompilerGenerator);
+            await CompileAndRespond(context, compilerLease.Compiler, req.content, req.defines, req.defaultUsing);
+        }
+
+        private static async Task CompileStatelessAndRespond(
+            HttpListenerContext context,
+            Func<(byte[] assemblyBytes, string scriptClass, string errorMsg, string notice)> compileAction)
+        {
+            CompileOnlyResponse responseData;
+            var compilerNotice = "";
+            try
+            {
+                var (assemblyBytes, scriptClassName, errorMsg, notice) = compileAction();
+                compilerNotice = notice ?? "";
+                responseData = new CompileOnlyResponse
+                {
+                    dllBase64 = assemblyBytes != null ? Convert.ToBase64String(assemblyBytes) : "",
+                    className = scriptClassName ?? "",
+                    error = errorMsg ?? ""
+                };
+            }
+            catch (Exception e)
+            {
+                responseData = new CompileOnlyResponse { error = e.ToString() };
+            }
+
+            var ok = string.IsNullOrEmpty(responseData.error);
+            var summary = ok
+                ? (string.IsNullOrEmpty(compilerNotice) ? "Compile succeeded" : compilerNotice)
+                : responseData.error;
+            var envelope = s_EnvelopeFactory.CreateEnvelope(ok, "compile", ok ? "ok" : "compile_error", summary, "", JsonUtility.ToJson(responseData));
+            await WriteEnvelopeResponseAsync(context, envelope, "EditorCompile");
         }
 
         private static async Task CompileAndRespond(HttpListenerContext context, IREPLCompiler compiler, string code, string defines, string defaultUsing)
@@ -673,6 +795,7 @@ namespace Zh1Zh1.CSharpConsole.Service
             private void Update()
             {
                 RecordMainThreadHeartbeat();
+                s_ReplServiceRegistry.EvictIdleSessionsIfDue();
             }
         }
 
@@ -1194,6 +1317,7 @@ namespace Zh1Zh1.CSharpConsole.Service
         private static void OnEditorUpdate()
         {
             RefreshCompilationFlagCache();
+            s_ReplServiceRegistry.EvictIdleSessionsIfDue();
 
             var state = GetRefreshStateSnapshot();
             if (!IsActiveRefreshPhase(state.PhaseValue))
@@ -1343,8 +1467,9 @@ namespace Zh1Zh1.CSharpConsole.Service
                 var targetPort = req.targetPort ?? "";
                 var runtimeDllPath = req.runtimeDllPath ?? "";
                 var reset = req.reset;
+                var isEphemeral = req.ephemeral && !reset;
 
-                ConsoleLog.Debug($"Runtime compile request: codeLength={code.Length}, session={uuid}, target={targetIP}:{targetPort}, runtimeDllPath={runtimeDllPath}, reset={reset}");
+                ConsoleLog.Debug($"Runtime compile request: codeLength={code.Length}, session={uuid}, target={targetIP}:{targetPort}, runtimeDllPath={runtimeDllPath}, reset={reset}, ephemeral={isEphemeral}");
 
                 if (reset)
                 {
@@ -1353,7 +1478,7 @@ namespace Zh1Zh1.CSharpConsole.Service
                         throw new InvalidOperationException("Runtime reset requires a non-empty session id.");
                     }
 
-                    s_ReplServiceRegistry.RemoveCompilersForSession(uuid);
+                    s_ReplServiceRegistry.ResetSessionState(uuid);
 
                     result = await ForwardReset(targetIP, targetPort, uuid);
                 }
@@ -1362,7 +1487,7 @@ namespace Zh1Zh1.CSharpConsole.Service
                     // Resolved before compiling rather than after: the question is what to
                     // compile against, so there is nothing to learn from compiling first.
                     var (refusal, compileSetPath, registeredBuildGuid) = await ResolveRuntimeCompileSet(targetIP, targetPort, runtimeDllPath, uuid);
-                    if (refusal == null || registeredBuildGuid != null)
+                    if (!isEphemeral && (refusal == null || registeredBuildGuid != null))
                     {
                         // Keep the build binding even when its first submission needs a
                         // decision, so completion picks up a later registration immediately.
@@ -1374,20 +1499,34 @@ namespace Zh1Zh1.CSharpConsole.Service
                         return;
                     }
 
-                    var compiler = s_ReplServiceRegistry.FetchRuntimeREPLCompiler(uuid, compileSetPath, s_RuntimeREPLCompilerGenerator);
-                    var (compileBytes, compileScriptClsName, errorMsg) = compiler.Compile(code, defines, defaultUsing);
-                    var compilerNotice = ConsumeCompilerNotice(compiler);
+                    byte[] compileBytes;
+                    string compileScriptClsName;
+                    string errorMsg;
+                    string compilerNotice;
+                    if (isEphemeral)
+                    {
+                        (compileBytes, compileScriptClsName, errorMsg, compilerNotice) =
+                            CompileRuntimeStatelessInternal(compileSetPath, code, defines, defaultUsing);
+                    }
+                    else
+                    {
+                        using var compilerLease = s_ReplServiceRegistry.BorrowRuntimeREPLCompiler(uuid, compileSetPath, s_RuntimeREPLCompilerGenerator);
+                        var compiler = compilerLease.Compiler;
+                        (compileBytes, compileScriptClsName, errorMsg) = compiler.Compile(code, defines, defaultUsing);
+                        compilerNotice = ConsumeCompilerNotice(compiler);
+                    }
+
                     if (!string.IsNullOrEmpty(errorMsg))
                     {
                         result = $"Compile failed: {errorMsg}";
                     }
                     else if (compileBytes == null)
                     {
-                        result = compilerNotice;
+                        result = compilerNotice ?? "";
                     }
                     else
                     {
-                        var executeResult = await ForwardDllToPlayer(targetIP, targetPort, uuid, compileBytes, compileScriptClsName);
+                        var executeResult = await ForwardDllToPlayer(targetIP, targetPort, uuid, compileBytes, compileScriptClsName, isEphemeral);
                         result = CombineCompilerNotice(compilerNotice, executeResult);
                     }
                 }
@@ -1636,14 +1775,15 @@ namespace Zh1Zh1.CSharpConsole.Service
             }
         }
 
-        private static async Task<string> ForwardDllToPlayer(string ip, string port, string uuid, byte[] dllBytes, string className)
+        private static async Task<string> ForwardDllToPlayer(string ip, string port, string uuid, byte[] dllBytes, string className, bool ephemeral = false)
         {
             var request = new ExecuteREPLRequest
             {
                 dllBase64 = Convert.ToBase64String(dllBytes),
                 className = className,
                 uuid = uuid,
-                reset = false
+                reset = false,
+                ephemeral = ephemeral
             };
             return await PostToPlayer(ip, port, request, "DLL");
         }
@@ -1748,14 +1888,15 @@ namespace Zh1Zh1.CSharpConsole.Service
                 string result;
                 if (req.reset)
                 {
-                    s_ReplServiceRegistry.RemoveExecutor(uuid);
+                    s_ReplServiceRegistry.ResetSessionState(uuid);
                     result = "Reset Success!";
                 }
                 else
                 {
                     var dllBase64 = req.dllBase64 ?? "";
                     var className = req.className ?? "";
-                    ConsoleLog.Debug($"Execute request: dllLength={dllBase64.Length}, class={className}, session={uuid}, reset={req.reset}");
+                    var isEphemeral = req.ephemeral;
+                    ConsoleLog.Debug($"Execute request: dllLength={dllBase64.Length}, class={className}, session={uuid}, reset={req.reset}, ephemeral={isEphemeral}");
                     if (string.IsNullOrEmpty(dllBase64))
                     {
                         result = "No dll data";
@@ -1765,8 +1906,16 @@ namespace Zh1Zh1.CSharpConsole.Service
                         result = await MainThreadRequestRunner.RunOnMainThreadAsync(async () =>
                         {
                             var dllBytes = Convert.FromBase64String(dllBase64);
-                            var executor = s_ReplServiceRegistry.FetchExecutor(uuid, s_RuntimeREPLExecutorGenerator);
-                            var execResult = await executor.ExecuteAsync(dllBytes, className);
+                            object execResult;
+                            if (isEphemeral)
+                            {
+                                execResult = await Executor.REPLExecutor.ExecuteEphemeralAsync(dllBytes, className);
+                            }
+                            else
+                            {
+                                var executor = s_ReplServiceRegistry.FetchExecutor(uuid, s_RuntimeREPLExecutorGenerator);
+                                execResult = await executor.ExecuteAsync(dllBytes, className);
+                            }
                             return execResult?.ToString() ?? "";
                         });
                     }

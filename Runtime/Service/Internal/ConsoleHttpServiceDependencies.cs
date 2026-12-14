@@ -14,7 +14,9 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             Func<HttpListenerContext, HttpResponseEnvelope, string, Task> writeEnvelopeResponseAsync,
             Func<string, IREPLCompiler> fetchEditorReplCompiler,
             Func<string, string, IREPLCompiler> fetchRuntimeReplCompiler,
-            Func<string, string> findRuntimeCompileSet)
+            Func<string, string> findRuntimeCompileSet,
+            Func<string, CompilerBorrowScope> borrowEditorReplCompiler = null,
+            Func<string, string, CompilerBorrowScope> borrowRuntimeReplCompiler = null)
         {
             EnvelopeFactory = envelopeFactory;
             BuildHealthResponseSnapshot = buildHealthResponseSnapshot;
@@ -22,6 +24,8 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             FetchEditorReplCompiler = fetchEditorReplCompiler;
             FetchRuntimeReplCompiler = fetchRuntimeReplCompiler;
             FindRuntimeCompileSet = findRuntimeCompileSet;
+            BorrowEditorReplCompiler = borrowEditorReplCompiler;
+            BorrowRuntimeReplCompiler = borrowRuntimeReplCompiler;
         }
 
         public HttpEnvelopeFactory EnvelopeFactory { get; }
@@ -35,6 +39,10 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
         public Func<string, string, IREPLCompiler> FetchRuntimeReplCompiler { get; }
 
         public Func<string, string> FindRuntimeCompileSet { get; }
+
+        public Func<string, CompilerBorrowScope> BorrowEditorReplCompiler { get; }
+
+        public Func<string, string, CompilerBorrowScope> BorrowRuntimeReplCompiler { get; }
 
         public static async Task<string> ReadRequestBodyAsync(HttpListenerContext context)
         {

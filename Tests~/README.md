@@ -10,6 +10,14 @@ Copy a script to the consuming project's `Temp/CSharpConsole/AgentScratch/`, the
   replacement and skip changes, compiler invalidation, explicit overrides, and
   session cleanup. It uses an independent registry and removes its unique
   compile-set store fixtures in `finally`.
+- `SessionMemoryLeakRegression.cs` checks cross-session `SharedMetadataReferenceCache`
+  deduplication across 50 stateful compilers, bounded LRU (`<= 32`) and idle
+  session eviction (including empty session IDs), stateless `ephemeral`
+  compilation and `REPLExecutor.ExecuteEphemeralAsync` (`new object[2]`) with
+  `< 1 MiB/call` `StatelessSeedCache` `ReferenceManager` reuse, hot-overwritten
+  DLL retirement and deterministic `AssemblyMetadata.Dispose()`, multi-threaded
+  `CompilerBorrowScope` vs concurrent eviction race safety, and zero-residue
+  cache teardown.
 
 The build-record and reference scripts create isolated fixtures under the
 consuming project's `Temp/`. The session script cleans up its own unique entries

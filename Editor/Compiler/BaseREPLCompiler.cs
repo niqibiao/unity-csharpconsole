@@ -19,14 +19,46 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
     /// Roslyn script compiler.
     /// - Supports predefined usings and cached user usings.
     /// - Uses ScriptCompilation for REPL state across submissions.
+    /// - Shares native PE metadata across sessions via <see cref="SharedMetadataReferenceCache"/>.
+    /// - Supports stateless compilation reusing <see cref="StatelessSeedCache"/> ReferenceManager.
     /// - Configures TopLevelBinderFlags so private member access can compile.
     /// - Post-processes the output assembly to inject SecurityPermission(SkipVerification) so Mono skips JIT verification.
     /// - Supports runtimeDllPath to replace editor assembly references with player assemblies.
     /// </summary>
-    public class BaseREPLCompiler : IREPLCompiler, IREPLCompilerNoticeProvider, IREPLCompletionProvider
+    public class BaseREPLCompiler : IREPLCompiler, IREPLCompilerNoticeProvider, IREPLCompletionProvider, IDisposable
     {
         public const int MAX_SUBMISSION_ID = REPLExecutorLimits.MAX_SUBMISSION_ID;
 
+        private const string AccessibilityFallbackNoticeText =
+            "[REPL NOTICE]\n" +
+            "Symbol conflict detected: this submission was recompiled with standard C# accessibility.\n" +
+            "Non-public member access is unavailable in this submission.\n" +
+            "Later submissions still try the REPL accessibility bypass first.";
+
+        private static long s_NextCompilerInstanceId;
+        private static long s_NextEphemeralSubmissionId;
+
+        private static readonly string[] s_DefaultUsings =
+        {
+            "using System;",
+            "using UnityEngine;",
+        };
+
+        private static readonly HashSet<string> s_CompilerPluginAssemblyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Microsoft.CodeAnalysis",
+            "Microsoft.CodeAnalysis.CSharp",
+            "System.Reflection.Metadata",
+            "System.Collections.Immutable",
+            "System.Runtime.CompilerServices.Unsafe",
+            "dnlib",
+        };
+
+        private static readonly string s_RoslynPluginDir = SafeGetAssemblyDirectory(typeof(CSharpCompilation).Assembly);
+        private static readonly string s_DnlibPluginDir = SafeGetAssemblyDirectory(typeof(ModuleDefMD).Assembly);
+
+        private readonly object m_SyncLock = new object();
+        private readonly long m_InstanceId;
         private readonly string m_AssemblyPrefix;
         private readonly bool m_CacheReferences;
         private readonly string m_DefaultDefines;
@@ -37,14 +69,13 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         private int m_SubmissionId;
         private CSharpCompilation m_PreviousCompilation;
         private MetadataReference[] m_CachedReferences;
+        private long m_CachedReferencesEpoch;
+        private bool m_IncludeCompilerPluginReferences;
+        private bool m_CachedIncludesCompilerPlugins;
+        private readonly List<SharedMetadataReferenceCache.Lease> m_AcquiredLeases = new List<SharedMetadataReferenceCache.Lease>();
         private string m_PendingNotice;
         private bool m_HasReportedAccessibilityFallback;
-
-        private readonly static string[] s_DefaultUsings =
-        {
-            "using System;",
-            "using UnityEngine;",
-        };
+        private bool m_Disposed;
 
         private readonly HashSet<string> m_CachedUsingLines = new HashSet<string>(StringComparer.Ordinal);
 
@@ -52,94 +83,217 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         /// <param name="useOnlyRuntimeReferences">Treat <paramref name="runtimeDllPath"/> as the complete reference set, without adding Editor assemblies.</param>
         public BaseREPLCompiler(string assemblyPrefix, string defaultDefines, bool cacheReferences, string runtimeDllPath = null, bool ignoreRequestDefines = false, bool useOnlyRuntimeReferences = false)
         {
+            m_InstanceId = Interlocked.Increment(ref s_NextCompilerInstanceId);
             m_AssemblyPrefix = assemblyPrefix;
             m_DefaultDefines = defaultDefines ?? "";
             m_IgnoreRequestDefines = ignoreRequestDefines;
             m_UseOnlyRuntimeReferences = useOnlyRuntimeReferences;
             m_CacheReferences = cacheReferences;
             m_RuntimeDllPath = runtimeDllPath;
-            ConsoleLog.Debug($"BaseREPLCompiler created: assemblyPrefix={m_AssemblyPrefix}, defaultDefines={m_DefaultDefines}, cacheReferences={m_CacheReferences}, runtimeDllPath={m_RuntimeDllPath}");
+            ConsoleLog.Debug($"BaseREPLCompiler created: id={m_InstanceId}, assemblyPrefix={m_AssemblyPrefix}, defaultDefines={m_DefaultDefines}, cacheReferences={m_CacheReferences}, runtimeDllPath={m_RuntimeDllPath}");
         }
 
         /// <summary>
-        /// Compiles REPL code.
+        /// Compiles REPL code within this stateful compiler session.
         /// </summary>
         /// <param name="code">User code.</param>
         /// <param name="defines">Preprocessor symbols separated by semicolons. Falls back to m_DefaultDefines when empty, and is ignored when m_IgnoreRequestDefines is set.</param>
         /// <param name="defaultUsing">Additional default using prefix.</param>
         public virtual (byte[] assemblyBytes, string scriptClass, string errorMsg) Compile(string code, string defines = null, string defaultUsing = null)
         {
-            m_PendingNotice = null;
-            if (m_SubmissionId >= MAX_SUBMISSION_ID)
+            lock (m_SyncLock)
             {
-                return (null, null, "Submission buffer is full");
-            }
+                ThrowIfDisposed();
+                m_PendingNotice = null;
+                if (m_SubmissionId >= MAX_SUBMISSION_ID)
+                {
+                    return (null, null, "Submission buffer is full");
+                }
 
-            var allDefineSymbols = ResolveDefineSymbols(defines);
+                if (!m_IncludeCompilerPluginReferences
+                    && (CodeRequestsCompilerPlugins(code) || CodeRequestsCompilerPlugins(defaultUsing)))
+                {
+                    m_IncludeCompilerPluginReferences = true;
+                }
+
+                var allDefineSymbols = ResolveDefineSymbols(defines, m_DefaultDefines, m_IgnoreRequestDefines);
+                var parseOptions = new CSharpParseOptions(kind: SourceCodeKind.Script).WithPreprocessorSymbols(allDefineSymbols);
+
+                var fullCode = BuildUsingPrefixLocked(defaultUsing) + (code ?? "");
+                var tree = CSharpSyntaxTree.ParseText(fullCode, parseOptions);
+                var root = (CompilationUnitSyntax)tree.GetRoot();
+
+                var deDupRoot = DeDupUsings(root);
+                tree = CSharpSyntaxTree.Create(deDupRoot, parseOptions);
+
+                if (IsOnlyUsings(deDupRoot))
+                {
+                    // Validate before caching: a broken using cached here would poison every later submission.
+                    var usingErrorMsg = ValidateUsingsLocked(deDupRoot, parseOptions);
+                    if (usingErrorMsg != null)
+                    {
+                        return (null, null, usingErrorMsg);
+                    }
+
+                    CacheUsingsLocked(root);
+                    return default;
+                }
+
+                var refs = GetReferencesLocked();
+
+                var uniqueName = $"{m_AssemblyPrefix}{m_InstanceId}_{m_SubmissionId}";
+                var assemblyName = uniqueName;
+                var scriptClassName = uniqueName;
+
+                var compilation = CSharpCompilation.CreateScriptCompilation(
+                    assemblyName,
+                    tree,
+                    refs,
+                    BuildSubmissionOptions(scriptClassName, ignoreAccessibility: true),
+                    m_PreviousCompilation,
+                    typeof(object)
+                );
+
+                using var ms = new MemoryStream();
+                var result = compilation.Emit(ms);
+                string splitSubmissionHint = null;
+                if (!result.Success && HasAmbiguityErrors(result.Diagnostics))
+                {
+                    // Same-named internal types in two assemblies (e.g. DocumentFormat.OpenXml +
+                    // DocumentFormat.OpenXml.Framework polyfills) only become ambiguous (CS0433 etc.)
+                    // because accessibility is ignored; retry once with standard accessibility rules.
+                    var strictCompilation = CSharpCompilation.CreateScriptCompilation(
+                        assemblyName,
+                        tree,
+                        refs,
+                        BuildSubmissionOptions(scriptClassName, ignoreAccessibility: false),
+                        m_PreviousCompilation,
+                        typeof(object)
+                    );
+                    ms.SetLength(0);
+                    var strictResult = strictCompilation.Emit(ms);
+                    if (strictResult.Success)
+                    {
+                        compilation = strictCompilation;
+                        result = strictResult;
+                        RecordAccessibilityFallbackNoticeLocked();
+                    }
+                    else
+                    {
+                        splitSubmissionHint = BuildSplitSubmissionHint(result.Diagnostics, strictResult.Diagnostics);
+                    }
+                }
+
+                if (!result.Success)
+                {
+                    var errorsOnly = result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error);
+                    var resultMsg = Enumerable.Aggregate(errorsOnly, "", (current, diag) => current + diag);
+                    if (splitSubmissionHint != null)
+                    {
+                        resultMsg += splitSubmissionHint;
+                    }
+
+                    return (null, null, resultMsg);
+                }
+
+                CacheUsingsLocked(root);
+                m_SubmissionId++;
+                Volatile.Write(ref m_PreviousCompilation, compilation);
+
+                var assemblyBytes = ms.ToArray();
+                assemblyBytes = PostProcess(assemblyBytes);
+                return (assemblyBytes, scriptClassName, null);
+            }
+        }
+
+        /// <summary>
+        /// Compiles a single stateless (<c>ephemeral = true</c>) submission without creating or mutating
+        /// any session state, reusing <see cref="StatelessSeedCache"/>'s bound <c>ReferenceManager</c>.
+        /// </summary>
+        internal static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileStatelessCore(
+            string code,
+            string defines,
+            string defaultUsing,
+            string defaultDefines,
+            string runtimeDllPath,
+            bool ignoreRequestDefines,
+            bool useOnlyRuntimeReferences)
+        {
+            var allDefineSymbols = ResolveDefineSymbols(defines, defaultDefines ?? "", ignoreRequestDefines);
             var parseOptions = new CSharpParseOptions(kind: SourceCodeKind.Script).WithPreprocessorSymbols(allDefineSymbols);
 
-            var fullCode = BuildUsingPrefix(defaultUsing) + code;
+            var fullCode = BuildStatelessUsingPrefix(defaultUsing) + (code ?? "");
+            var includePlugins = CodeRequestsCompilerPlugins(fullCode);
+            var normalizedDir = NormalizeOptionalDirectoryPath(runtimeDllPath);
+
+            var seedKey = new StatelessSeedCache.SeedKey(useOnlyRuntimeReferences, normalizedDir, includePlugins);
+            using var seedScope = StatelessSeedCache.BorrowOrBuild(
+                seedKey,
+                () => AcquireReferenceSet(useOnlyRuntimeReferences, runtimeDllPath, includePlugins),
+                BuildSubmissionOptions);
+
             var tree = CSharpSyntaxTree.ParseText(fullCode, parseOptions);
             var root = (CompilationUnitSyntax)tree.GetRoot();
-
             var deDupRoot = DeDupUsings(root);
             tree = CSharpSyntaxTree.Create(deDupRoot, parseOptions);
 
+            string notice = null;
             if (IsOnlyUsings(deDupRoot))
             {
-                // Validate before caching: a broken using cached here would poison every later submission.
-                var usingErrorMsg = ValidateUsings(deDupRoot, parseOptions);
-                if (usingErrorMsg != null)
+                var sb = new StringBuilder();
+                foreach (var u in deDupRoot.Usings)
                 {
-                    return (null, null, usingErrorMsg);
+                    sb.AppendLine(NormalizeUsingLine(u));
                 }
-                CacheUsings(root);
-                return default;
+
+                var usingTree = CSharpSyntaxTree.ParseText(sb.ToString(), parseOptions);
+                var ignoreErrors = seedScope.Slot
+                    .ForkStatelessCompilation(usingTree, "UsingValidation", ignoreAccessibility: true)
+                    .GetDiagnostics()
+                    .Where(d => d.Severity == DiagnosticSeverity.Error)
+                    .ToList();
+                if (ignoreErrors.Count > 0 && HasAmbiguityErrors(ignoreErrors))
+                {
+                    var strictErrors = seedScope.Slot
+                        .ForkStatelessCompilation(usingTree, "UsingValidation", ignoreAccessibility: false)
+                        .GetDiagnostics()
+                        .Where(d => d.Severity == DiagnosticSeverity.Error)
+                        .ToList();
+                    if (strictErrors.Count == 0)
+                    {
+                        return (null, null, null, AccessibilityFallbackNoticeText);
+                    }
+                }
+
+                var usingErrorMsg = Enumerable.Aggregate(ignoreErrors, "", (current, diag) => current + diag);
+                return usingErrorMsg.Length > 0
+                    ? (null, null, usingErrorMsg, null)
+                    : (null, null, null, null);
             }
 
-            var refs = GetReferences();
+            var ephemeralId = Interlocked.Increment(ref s_NextEphemeralSubmissionId);
+            var ephemeralName = $"EphemeralScript_{ephemeralId}";
 
-            var assemblyName = $"{m_AssemblyPrefix}{GetHashCode()}_{m_SubmissionId}";
-            var scriptClassName = $"{m_AssemblyPrefix}{GetHashCode()}_{m_SubmissionId}";
-
-            var compilation = CSharpCompilation.CreateScriptCompilation(
-                assemblyName,
-                tree,
-                refs,
-                BuildSubmissionOptions(scriptClassName, ignoreAccessibility: true),
-                m_PreviousCompilation,
-                typeof(object)
-            );
-
+            var compilation = seedScope.Slot.ForkStatelessCompilation(tree, ephemeralName, ignoreAccessibility: true);
             using var ms = new MemoryStream();
             var result = compilation.Emit(ms);
             string splitSubmissionHint = null;
             if (!result.Success && HasAmbiguityErrors(result.Diagnostics))
             {
-                // Same-named internal types in two assemblies (e.g. DocumentFormat.OpenXml +
-                // DocumentFormat.OpenXml.Framework polyfills) only become ambiguous (CS0433 etc.)
-                // because accessibility is ignored; retry once with standard accessibility rules.
-                var strictCompilation = CSharpCompilation.CreateScriptCompilation(
-                    assemblyName,
-                    tree,
-                    refs,
-                    BuildSubmissionOptions(scriptClassName, ignoreAccessibility: false),
-                    m_PreviousCompilation,
-                    typeof(object)
-                );
+                var strictCompilation = seedScope.Slot.ForkStatelessCompilation(tree, ephemeralName, ignoreAccessibility: false);
                 ms.SetLength(0);
                 var strictResult = strictCompilation.Emit(ms);
                 if (strictResult.Success)
                 {
-                    compilation = strictCompilation;
                     result = strictResult;
-                    RecordAccessibilityFallbackNotice();
+                    notice = AccessibilityFallbackNoticeText;
                 }
                 else
                 {
                     splitSubmissionHint = BuildSplitSubmissionHint(result.Diagnostics, strictResult.Diagnostics);
                 }
             }
+
             if (!result.Success)
             {
                 var errorsOnly = result.Diagnostics.Where(d => d.Severity == DiagnosticSeverity.Error);
@@ -148,28 +302,66 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 {
                     resultMsg += splitSubmissionHint;
                 }
-                return (null, null, resultMsg);
+
+                return (null, null, resultMsg, null);
             }
 
-            CacheUsings(root);
-            m_SubmissionId++;
-            Volatile.Write(ref m_PreviousCompilation, compilation);
-
-            var assemblyBytes = ms.ToArray();
-            assemblyBytes = PostProcess(assemblyBytes);
-            return (assemblyBytes, scriptClassName, null);
+            var assemblyBytes = PostProcess(ms.ToArray(), overrideAssemblyName: ephemeralName);
+            return (assemblyBytes, ephemeralName, null, notice);
         }
 
         public string ConsumeNotice()
         {
-            var notice = m_PendingNotice;
-            m_PendingNotice = null;
-            return notice;
+            lock (m_SyncLock)
+            {
+                var notice = m_PendingNotice;
+                m_PendingNotice = null;
+                return notice;
+            }
         }
 
-        private static byte[] PostProcess(byte[] rawAssembly)
+        public void Dispose()
+        {
+            SharedMetadataReferenceCache.Lease[] leasesToRelease = null;
+            lock (m_SyncLock)
+            {
+                if (m_Disposed)
+                {
+                    return;
+                }
+
+                m_Disposed = true;
+                Volatile.Write(ref m_PreviousCompilation, null);
+                m_CachedReferences = null;
+                m_PendingNotice = null;
+                m_CachedUsingLines.Clear();
+                if (m_AcquiredLeases.Count > 0)
+                {
+                    leasesToRelease = m_AcquiredLeases.ToArray();
+                    m_AcquiredLeases.Clear();
+                }
+            }
+
+            ReleaseLeases(leasesToRelease);
+        }
+
+        private void ThrowIfDisposed()
+        {
+            if (m_Disposed)
+            {
+                throw new ObjectDisposedException(GetType().Name);
+            }
+        }
+
+        private static byte[] PostProcess(byte[] rawAssembly, string overrideAssemblyName = null)
         {
             using var module = ModuleDefMD.Load(rawAssembly, new ModuleCreationOptions { TryToLoadPdbFromDisk = false });
+
+            if (!string.IsNullOrEmpty(overrideAssemblyName))
+            {
+                module.Assembly.Name = overrideAssemblyName;
+                module.Name = overrideAssemblyName + ".dll";
+            }
 
             var namedArg = new CANamedArgument(
                 false,
@@ -190,14 +382,11 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             return outMs.ToArray();
         }
 
-        private void CacheUsings(CompilationUnitSyntax root)
+        private void CacheUsingsLocked(CompilationUnitSyntax root)
         {
-            lock (m_CachedUsingLines)
+            foreach (var u in root.Usings)
             {
-                foreach (var u in root.Usings)
-                {
-                    m_CachedUsingLines.Add(NormalizeUsingLine(u));
-                }
+                m_CachedUsingLines.Add(NormalizeUsingLine(u));
             }
         }
 
@@ -209,7 +398,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             return line;
         }
 
-        private static CSharpCompilationOptions BuildSubmissionOptions(string scriptClassName, bool ignoreAccessibility)
+        internal static CSharpCompilationOptions BuildSubmissionOptions(string scriptClassName, bool ignoreAccessibility)
         {
             var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
                 .WithOptimizationLevel(OptimizationLevel.Release)
@@ -219,6 +408,22 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             if (ignoreAccessibility)
                 SetIgnoreAccessibility(options);
             return options;
+        }
+
+        internal static void EnsureIgnoreAccessibilityOption(CSharpCompilationOptions options)
+        {
+            if (options == null || s_TopLevelBinderFlags == null)
+            {
+                return;
+            }
+
+            var currentValue = s_TopLevelBinderFlags.GetValue(options);
+            if (currentValue is uint flags && flags == ((uint)1 << 22))
+            {
+                return;
+            }
+
+            SetIgnoreAccessibility(options);
         }
 
         // Error ids that indicate same-named types/members colliding across assemblies —
@@ -232,17 +437,13 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             return diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error && s_AmbiguityErrorIds.Contains(d.Id));
         }
 
-        private void RecordAccessibilityFallbackNotice()
+        private void RecordAccessibilityFallbackNoticeLocked()
         {
             if (m_HasReportedAccessibilityFallback)
                 return;
 
             m_HasReportedAccessibilityFallback = true;
-            m_PendingNotice =
-                "[REPL NOTICE]\n" +
-                "Symbol conflict detected: this submission was recompiled with standard C# accessibility.\n" +
-                "Non-public member access is unavailable in this submission.\n" +
-                "Later submissions still try the REPL accessibility bypass first.";
+            m_PendingNotice = AccessibilityFallbackNoticeText;
         }
 
         /// <summary>
@@ -282,7 +483,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         /// Compiles the using directives alone (normalized with trailing semicolons) and returns
         /// the aggregated error message, or null when they are all valid.
         /// </summary>
-        private string ValidateUsings(CompilationUnitSyntax root, CSharpParseOptions parseOptions)
+        private string ValidateUsingsLocked(CompilationUnitSyntax root, CSharpParseOptions parseOptions)
         {
             var sb = new StringBuilder();
             foreach (var u in root.Usings)
@@ -290,15 +491,15 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 
             var tree = CSharpSyntaxTree.ParseText(sb.ToString(), parseOptions);
 
-            var errors = GetUsingValidationErrors(tree, ignoreAccessibility: true);
+            var errors = GetUsingValidationErrorsLocked(tree, ignoreAccessibility: true);
             if (errors.Count > 0 && HasAmbiguityErrors(errors))
             {
                 // Same fallback as Compile: e.g. "using static X;" where X is dual-defined
                 // internal/public across assemblies is only ambiguous when accessibility is ignored.
-                var strictErrors = GetUsingValidationErrors(tree, ignoreAccessibility: false);
+                var strictErrors = GetUsingValidationErrorsLocked(tree, ignoreAccessibility: false);
                 if (strictErrors.Count == 0)
                 {
-                    RecordAccessibilityFallbackNotice();
+                    RecordAccessibilityFallbackNoticeLocked();
                     return null;
                 }
             }
@@ -307,12 +508,12 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             return errorMsg.Length > 0 ? errorMsg : null;
         }
 
-        private List<Diagnostic> GetUsingValidationErrors(SyntaxTree tree, bool ignoreAccessibility)
+        private List<Diagnostic> GetUsingValidationErrorsLocked(SyntaxTree tree, bool ignoreAccessibility)
         {
             var compilation = CSharpCompilation.CreateScriptCompilation(
                 "UsingValidation",
                 tree,
-                GetReferences(),
+                GetReferencesLocked(),
                 BuildSubmissionOptions("UsingValidation", ignoreAccessibility),
                 m_PreviousCompilation,
                 typeof(object));
@@ -340,7 +541,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             return root.WithUsings(SyntaxFactory.List(uniqueUsings));
         }
 
-        private string BuildUsingPrefix(string extraUsings)
+        private string BuildUsingPrefixLocked(string extraUsings)
         {
             var sb = new StringBuilder();
 
@@ -366,114 +567,316 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             return sb.ToString();
         }
 
-        private MetadataReference[] GetReferences()
+        private static string BuildStatelessUsingPrefix(string extraUsings)
         {
-            if (m_CacheReferences && m_CachedReferences != null)
+            var sb = new StringBuilder();
+            if (!string.IsNullOrEmpty(extraUsings))
+            {
+                var extraUsingLines = extraUsings.Split('\n');
+                foreach (var u in extraUsingLines)
+                {
+                    sb.AppendLine(u);
+                }
+            }
+
+            foreach (var u in s_DefaultUsings)
+            {
+                sb.AppendLine(u);
+            }
+
+            return sb.ToString();
+        }
+
+        private MetadataReference[] GetReferencesLocked()
+        {
+            var currentEpoch = SharedMetadataReferenceCache.CurrentEpoch;
+            if (m_CacheReferences
+                && m_CachedReferences != null
+                && m_CachedReferencesEpoch == currentEpoch
+                && m_CachedIncludesCompilerPlugins == m_IncludeCompilerPluginReferences)
             {
                 return m_CachedReferences;
             }
 
-            if (m_UseOnlyRuntimeReferences)
+            var (newLeases, _, _) = AcquireReferenceSet(
+                m_UseOnlyRuntimeReferences,
+                m_RuntimeDllPath,
+                m_IncludeCompilerPluginReferences);
+
+            var refs = new MetadataReference[newLeases.Length];
+            for (var i = 0; i < newLeases.Length; i++)
             {
-                // A build's set is complete. Falling back to the Editor would make
-                // missing player APIs compile successfully and fail only at execution.
-                if (string.IsNullOrEmpty(m_RuntimeDllPath) || !Directory.Exists(m_RuntimeDllPath))
-                {
-                    throw new DirectoryNotFoundException($"Compile-set directory does not exist: {m_RuntimeDllPath}");
-                }
-
-                var dlls = Directory.GetFiles(m_RuntimeDllPath, "*.dll", SearchOption.AllDirectories);
-                if (dlls.Length == 0)
-                {
-                    throw new InvalidOperationException($"Compile set contains no assemblies: {m_RuntimeDllPath}");
-                }
-
-                var references = new List<MetadataReference>();
-                foreach (var dll in dlls)
-                {
-                    try
-                    {
-                        references.Add(MetadataReference.CreateFromFile(dll));
-                    }
-                    catch (Exception e)
-                    {
-                        throw new InvalidOperationException($"Could not read compile-set assembly '{dll}': {e.Message}", e);
-                    }
-                }
-
-                m_CachedReferences = references.ToArray();
-                return m_CachedReferences;
+                refs[i] = newLeases[i].Reference;
             }
 
-            var refs = new List<MetadataReference>();
-            var addedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-            // 1. If runtimeDllPath is specified, collect DLLs from that directory for replacement.
-            var customDlls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (!string.IsNullOrEmpty(m_RuntimeDllPath) && Directory.Exists(m_RuntimeDllPath))
+            SharedMetadataReferenceCache.Lease[] oldLeases = null;
+            if (m_AcquiredLeases.Count > 0)
             {
-                foreach (var dll in Directory.GetFiles(m_RuntimeDllPath, "*.dll", SearchOption.AllDirectories))
-                {
-                    var name = Path.GetFileNameWithoutExtension(dll);
-                    if (!customDlls.ContainsKey(name))
-                        customDlls.Add(name, dll);
-                }
+                oldLeases = m_AcquiredLeases.ToArray();
+                m_AcquiredLeases.Clear();
             }
 
-            // 2. Iterate over assemblies already loaded in the AppDomain.
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                if (asm.IsDynamic || string.IsNullOrEmpty(asm.Location))
-                    continue;
+            m_AcquiredLeases.AddRange(newLeases);
+            ReleaseLeases(oldLeases);
 
-                var name = Path.GetFileNameWithoutExtension(asm.Location);
-
-                // If runtimeDllPath is specified, skip assemblies already provided by the custom DLL set so the player version is used instead.
-                if (!string.IsNullOrEmpty(m_RuntimeDllPath) && customDlls.ContainsKey(name))
-                {
-                    continue;
-                }
-
-                string dllPath = asm.Location;
-
-                if (!addedNames.Contains(name))
-                {
-                    try
-                    {
-                        refs.Add(MetadataReference.CreateFromFile(dllPath));
-                        addedNames.Add(name);
-                    }
-                    catch (Exception)
-                    {
-                        // Ignore assemblies that cannot be loaded.
-                    }
-                }
-            }
-
-            // 3. Add remaining DLLs from the custom directory, including player-only assemblies.
-            foreach (var kvp in customDlls)
-            {
-                if (!addedNames.Contains(kvp.Key))
-                {
-                    try
-                    {
-                        refs.Add(MetadataReference.CreateFromFile(kvp.Value));
-                        addedNames.Add(kvp.Key);
-                    }
-                    catch (Exception)
-                    {
-                        // Ignore assemblies that cannot be loaded.
-                    }
-                }
-            }
-
-            var result = refs.ToArray();
+            m_CachedReferencesEpoch = SharedMetadataReferenceCache.CurrentEpoch;
+            m_CachedIncludesCompilerPlugins = m_IncludeCompilerPluginReferences;
             if (m_CacheReferences)
             {
-                m_CachedReferences = result;
+                m_CachedReferences = refs;
             }
 
-            return result;
+            return refs;
+        }
+
+        internal static (SharedMetadataReferenceCache.Lease[] leases, string[] customDllPaths, SharedMetadataReferenceCache.FileStamp[] customStamps) AcquireReferenceSet(
+            bool useOnlyRuntimeReferences,
+            string runtimeDllPath,
+            bool includeCompilerPluginReferences)
+        {
+            var acquired = new List<SharedMetadataReferenceCache.Lease>();
+            try
+            {
+                if (useOnlyRuntimeReferences)
+                {
+                    // A build's set is complete. Falling back to the Editor would make
+                    // missing player APIs compile successfully and fail only at execution.
+                    if (string.IsNullOrEmpty(runtimeDllPath) || !Directory.Exists(runtimeDllPath))
+                    {
+                        throw new DirectoryNotFoundException($"Compile-set directory does not exist: {runtimeDllPath}");
+                    }
+
+                    var dlls = Directory.GetFiles(runtimeDllPath, "*.dll", SearchOption.AllDirectories);
+                    if (dlls.Length == 0)
+                    {
+                        throw new InvalidOperationException($"Compile set contains no assemblies: {runtimeDllPath}");
+                    }
+
+                    Array.Sort(dlls, StringComparer.OrdinalIgnoreCase);
+                    var recordedPaths = new string[dlls.Length];
+                    var recordedStamps = new SharedMetadataReferenceCache.FileStamp[dlls.Length];
+
+                    for (var i = 0; i < dlls.Length; i++)
+                    {
+                        var dll = dlls[i];
+                        try
+                        {
+                            var lease = SharedMetadataReferenceCache.Acquire(dll, bypassStatThrottle: true);
+                            acquired.Add(lease);
+                            recordedPaths[i] = lease.FullPath;
+                            recordedStamps[i] = lease.Stamp;
+                        }
+                        catch (Exception e)
+                        {
+                            throw new InvalidOperationException($"Could not read compile-set assembly '{dll}': {e.Message}", e);
+                        }
+                    }
+
+                    return (acquired.ToArray(), recordedPaths, recordedStamps);
+                }
+
+                var addedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string[] customSnapshotPaths = Array.Empty<string>();
+                SharedMetadataReferenceCache.FileStamp[] customSnapshotStamps = Array.Empty<SharedMetadataReferenceCache.FileStamp>();
+
+                // 1. If runtimeDllPath is specified, collect DLLs from that directory for replacement.
+                var customDlls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                if (!string.IsNullOrEmpty(runtimeDllPath) && Directory.Exists(runtimeDllPath))
+                {
+                    var allCustomFiles = Directory.GetFiles(runtimeDllPath, "*.dll", SearchOption.AllDirectories);
+                    Array.Sort(allCustomFiles, StringComparer.OrdinalIgnoreCase);
+
+                    var validPaths = new List<string>(allCustomFiles.Length);
+                    var validStamps = new List<SharedMetadataReferenceCache.FileStamp>(allCustomFiles.Length);
+                    for (var i = 0; i < allCustomFiles.Length; i++)
+                    {
+                        var fullCustomPath = SharedMetadataReferenceCache.NormalizePath(allCustomFiles[i]);
+                        if (SharedMetadataReferenceCache.TryReadFileStamp(fullCustomPath, out var stamp))
+                        {
+                            validPaths.Add(fullCustomPath);
+                            validStamps.Add(stamp);
+                        }
+
+                        var name = Path.GetFileNameWithoutExtension(fullCustomPath);
+                        if (!customDlls.ContainsKey(name))
+                        {
+                            customDlls.Add(name, fullCustomPath);
+                        }
+                    }
+
+                    customSnapshotPaths = validPaths.ToArray();
+                    customSnapshotStamps = validStamps.ToArray();
+                }
+
+                // 2. Iterate over assemblies already loaded in the AppDomain.
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (asm.IsDynamic || string.IsNullOrEmpty(asm.Location))
+                        continue;
+
+                    var dllPath = asm.Location;
+                    var name = Path.GetFileNameWithoutExtension(dllPath);
+
+                    if (!includeCompilerPluginReferences && IsPrivateCompilerPluginAssembly(name, dllPath))
+                    {
+                        continue;
+                    }
+
+                    // If runtimeDllPath is specified, skip assemblies already provided by the custom DLL set so the player version is used instead.
+                    if (!string.IsNullOrEmpty(runtimeDllPath) && customDlls.ContainsKey(name))
+                    {
+                        continue;
+                    }
+
+                    if (!addedNames.Contains(name))
+                    {
+                        try
+                        {
+                            var lease = SharedMetadataReferenceCache.Acquire(dllPath, bypassStatThrottle: false);
+                            acquired.Add(lease);
+                            addedNames.Add(name);
+                        }
+                        catch (Exception)
+                        {
+                            // Ignore assemblies that cannot be loaded.
+                        }
+                    }
+                }
+
+                // 3. Add remaining DLLs from the custom directory, including player-only assemblies.
+                foreach (var kvp in customDlls)
+                {
+                    if (!addedNames.Contains(kvp.Key))
+                    {
+                        try
+                        {
+                            var lease = SharedMetadataReferenceCache.Acquire(kvp.Value, bypassStatThrottle: true);
+                            acquired.Add(lease);
+                            addedNames.Add(kvp.Key);
+                        }
+                        catch (Exception)
+                        {
+                            // Ignore assemblies that cannot be loaded.
+                        }
+                    }
+                }
+
+                return (acquired.ToArray(), customSnapshotPaths, customSnapshotStamps);
+            }
+            catch
+            {
+                for (var i = 0; i < acquired.Count; i++)
+                {
+                    acquired[i]?.Dispose();
+                }
+
+                throw;
+            }
+        }
+
+        private static void ReleaseLeases(SharedMetadataReferenceCache.Lease[] leases)
+        {
+            if (leases == null)
+            {
+                return;
+            }
+
+            for (var i = 0; i < leases.Length; i++)
+            {
+                leases[i]?.Dispose();
+            }
+        }
+
+        private static bool CodeRequestsCompilerPlugins(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+            {
+                return false;
+            }
+
+            return text.IndexOf("Microsoft.CodeAnalysis", StringComparison.Ordinal) >= 0
+                || text.IndexOf("dnlib", StringComparison.Ordinal) >= 0
+                || text.IndexOf("System.Reflection.Metadata", StringComparison.Ordinal) >= 0
+                || text.IndexOf("System.Collections.Immutable", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool IsPrivateCompilerPluginAssembly(string assemblySimpleName, string dllPath)
+        {
+            if (!s_CompilerPluginAssemblyNames.Contains(assemblySimpleName))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(dllPath))
+            {
+                return false;
+            }
+
+            var normalized = dllPath.Replace('\\', '/');
+            if (normalized.IndexOf("/Editor/Plugins/", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+
+            var dir = SafeGetDirectoryName(dllPath);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                if (!string.IsNullOrEmpty(s_RoslynPluginDir) && string.Equals(dir, s_RoslynPluginDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+
+                if (!string.IsNullOrEmpty(s_DnlibPluginDir) && string.Equals(dir, s_DnlibPluginDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string SafeGetAssemblyDirectory(Assembly assembly)
+        {
+            try
+            {
+                return assembly != null && !assembly.IsDynamic && !string.IsNullOrEmpty(assembly.Location)
+                    ? SafeGetDirectoryName(assembly.Location)
+                    : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static string SafeGetDirectoryName(string filePath)
+        {
+            try
+            {
+                var dir = Path.GetDirectoryName(Path.GetFullPath(filePath));
+                return dir ?? string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static string NormalizeOptionalDirectoryPath(string rawDir)
+        {
+            if (string.IsNullOrWhiteSpace(rawDir))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                return Path.GetFullPath(rawDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return rawDir;
+            }
         }
 
         // https://www.strathweb.com/2018/10/no-internalvisibleto-no-problem-bypassing-c-visibility-rules-with-roslyn/
@@ -493,10 +896,10 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             }
         }
 
-        private string[] ResolveDefineSymbols(string defines)
+        private static string[] ResolveDefineSymbols(string defines, string defaultDefines, bool ignoreRequestDefines)
         {
-            var str = m_IgnoreRequestDefines || string.IsNullOrEmpty(defines) ? m_DefaultDefines : defines;
-            return str.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries)
+            var str = ignoreRequestDefines || string.IsNullOrEmpty(defines) ? defaultDefines : defines;
+            return (str ?? "").Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries)
                 .Select(s => s.Trim())
                 .Where(s => s.Length > 0)
                 .ToArray();
@@ -512,100 +915,107 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         /// <returns>Completion items.</returns>
         public List<CompletionItem> GetCompletions(string code, int cursorPosition, string defines, string defaultUsing)
         {
-            var allDefineSymbols = ResolveDefineSymbols(defines);
-            var parseOptions = new CSharpParseOptions(kind: SourceCodeKind.Script)
-                .WithPreprocessorSymbols(allDefineSymbols);
-
-            string usingPrefix;
-            lock (m_CachedUsingLines)
+            lock (m_SyncLock)
             {
-                usingPrefix = BuildUsingPrefix(defaultUsing);
-            }
-            var fullCode = usingPrefix + code;
-            var adjustedPosition = usingPrefix.Length + cursorPosition;
+                ThrowIfDisposed();
 
-            if (adjustedPosition < 0) adjustedPosition = 0;
-            if (adjustedPosition > fullCode.Length) adjustedPosition = fullCode.Length;
-
-            var tree = CSharpSyntaxTree.ParseText(fullCode, parseOptions);
-
-            var prevCompilation = Volatile.Read(ref m_PreviousCompilation);
-            var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
-                .WithMetadataImportOptions(MetadataImportOptions.All)
-                .WithAllowUnsafe(true);
-            SetIgnoreAccessibility(options);
-
-            var compilation = CSharpCompilation.CreateScriptCompilation(
-                "CompletionTemp",
-                tree,
-                GetReferences(),
-                options,
-                prevCompilation,
-                typeof(object));
-
-            var semanticModel = compilation.GetSemanticModel(tree);
-
-            var root = tree.GetRoot();
-            var token = root.FindToken(adjustedPosition);
-
-            var memberAccess = token.Parent?.FirstAncestorOrSelf<MemberAccessExpressionSyntax>();
-            var qualifiedName = token.Parent?.FirstAncestorOrSelf<QualifiedNameSyntax>();
-            if (memberAccess == null && qualifiedName == null && adjustedPosition > 0)
-            {
-                token = root.FindToken(adjustedPosition - 1);
-                memberAccess = token.Parent?.FirstAncestorOrSelf<MemberAccessExpressionSyntax>();
-                qualifiedName = token.Parent?.FirstAncestorOrSelf<QualifiedNameSyntax>();
-            }
-
-            while (memberAccess?.Parent is MemberAccessExpressionSyntax outer
-                   && adjustedPosition > outer.OperatorToken.SpanStart)
-            {
-                memberAccess = outer;
-            }
-            if (memberAccess != null && adjustedPosition > memberAccess.OperatorToken.SpanStart)
-            {
-                var symbolInfo = semanticModel.GetSymbolInfo(memberAccess.Expression);
-
-                if (symbolInfo.Symbol is INamedTypeSymbol namedType)
+                if (!m_IncludeCompilerPluginReferences
+                    && (CodeRequestsCompilerPlugins(code) || CodeRequestsCompilerPlugins(defaultUsing)))
                 {
-                    var staticMembers = CollectAllTypeMembers(namedType)
-                        .Where(m => m.IsStatic);
-                    return BuildSortedCompletionItems(staticMembers);
+                    m_IncludeCompilerPluginReferences = true;
                 }
 
-                if (symbolInfo.Symbol is INamespaceSymbol ns)
+                var allDefineSymbols = ResolveDefineSymbols(defines, m_DefaultDefines, m_IgnoreRequestDefines);
+                var parseOptions = new CSharpParseOptions(kind: SourceCodeKind.Script)
+                    .WithPreprocessorSymbols(allDefineSymbols);
+
+                var usingPrefix = BuildUsingPrefixLocked(defaultUsing);
+                var fullCode = usingPrefix + (code ?? "");
+                var adjustedPosition = usingPrefix.Length + cursorPosition;
+
+                if (adjustedPosition < 0) adjustedPosition = 0;
+                if (adjustedPosition > fullCode.Length) adjustedPosition = fullCode.Length;
+
+                var tree = CSharpSyntaxTree.ParseText(fullCode, parseOptions);
+
+                var prevCompilation = Volatile.Read(ref m_PreviousCompilation);
+                var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+                    .WithMetadataImportOptions(MetadataImportOptions.All)
+                    .WithAllowUnsafe(true);
+                SetIgnoreAccessibility(options);
+
+                var compilation = CSharpCompilation.CreateScriptCompilation(
+                    "CompletionTemp",
+                    tree,
+                    GetReferencesLocked(),
+                    options,
+                    prevCompilation,
+                    typeof(object));
+
+                var semanticModel = compilation.GetSemanticModel(tree);
+
+                var root = tree.GetRoot();
+                var token = root.FindToken(adjustedPosition);
+
+                var memberAccess = token.Parent?.FirstAncestorOrSelf<MemberAccessExpressionSyntax>();
+                var qualifiedName = token.Parent?.FirstAncestorOrSelf<QualifiedNameSyntax>();
+                if (memberAccess == null && qualifiedName == null && adjustedPosition > 0)
                 {
-                    return BuildSortedCompletionItems(ns.GetMembers());
+                    token = root.FindToken(adjustedPosition - 1);
+                    memberAccess = token.Parent?.FirstAncestorOrSelf<MemberAccessExpressionSyntax>();
+                    qualifiedName = token.Parent?.FirstAncestorOrSelf<QualifiedNameSyntax>();
                 }
 
-                var typeInfo = semanticModel.GetTypeInfo(memberAccess.Expression);
-                var type = typeInfo.Type ?? typeInfo.ConvertedType;
-                if (type != null)
+                while (memberAccess?.Parent is MemberAccessExpressionSyntax outer
+                       && adjustedPosition > outer.OperatorToken.SpanStart)
                 {
-                    var lookupSymbols = semanticModel.LookupSymbols(adjustedPosition, type);
-                    var allTypeMembers = CollectAllTypeMembers(type);
-                    return BuildSortedCompletionItems(lookupSymbols.Concat(allTypeMembers));
+                    memberAccess = outer;
                 }
-            }
-
-            // Qualified names appear outside expressions (e.g. "using UnityEngine." or type positions);
-            // complete with members of the left namespace/type instead of falling back to scope lookup.
-            while (qualifiedName?.Parent is QualifiedNameSyntax outerName
-                   && adjustedPosition > outerName.DotToken.SpanStart)
-            {
-                qualifiedName = outerName;
-            }
-            if (qualifiedName != null && adjustedPosition > qualifiedName.DotToken.SpanStart)
-            {
-                var leftInfo = semanticModel.GetSymbolInfo(qualifiedName.Left);
-                if (leftInfo.Symbol is INamespaceOrTypeSymbol namespaceOrType)
+                if (memberAccess != null && adjustedPosition > memberAccess.OperatorToken.SpanStart)
                 {
-                    return BuildSortedCompletionItems(namespaceOrType.GetMembers());
-                }
-            }
+                    var symbolInfo = semanticModel.GetSymbolInfo(memberAccess.Expression);
 
-            var symbols = semanticModel.LookupSymbols(adjustedPosition);
-            return BuildSortedCompletionItems(symbols);
+                    if (symbolInfo.Symbol is INamedTypeSymbol namedType)
+                    {
+                        var staticMembers = CollectAllTypeMembers(namedType)
+                            .Where(m => m.IsStatic);
+                        return BuildSortedCompletionItems(staticMembers);
+                    }
+
+                    if (symbolInfo.Symbol is INamespaceSymbol ns)
+                    {
+                        return BuildSortedCompletionItems(ns.GetMembers());
+                    }
+
+                    var typeInfo = semanticModel.GetTypeInfo(memberAccess.Expression);
+                    var type = typeInfo.Type ?? typeInfo.ConvertedType;
+                    if (type != null)
+                    {
+                        var lookupSymbols = semanticModel.LookupSymbols(adjustedPosition, type);
+                        var allTypeMembers = CollectAllTypeMembers(type);
+                        return BuildSortedCompletionItems(lookupSymbols.Concat(allTypeMembers));
+                    }
+                }
+
+                // Qualified names appear outside expressions (e.g. "using UnityEngine." or type positions);
+                // complete with members of the left namespace/type instead of falling back to scope lookup.
+                while (qualifiedName?.Parent is QualifiedNameSyntax outerName
+                       && adjustedPosition > outerName.DotToken.SpanStart)
+                {
+                    qualifiedName = outerName;
+                }
+                if (qualifiedName != null && adjustedPosition > qualifiedName.DotToken.SpanStart)
+                {
+                    var leftInfo = semanticModel.GetSymbolInfo(qualifiedName.Left);
+                    if (leftInfo.Symbol is INamespaceOrTypeSymbol namespaceOrType)
+                    {
+                        return BuildSortedCompletionItems(namespaceOrType.GetMembers());
+                    }
+                }
+
+                var symbols = semanticModel.LookupSymbols(adjustedPosition);
+                return BuildSortedCompletionItems(symbols);
+            }
         }
 
         private static IEnumerable<ISymbol> CollectAllTypeMembers(ITypeSymbol type)
