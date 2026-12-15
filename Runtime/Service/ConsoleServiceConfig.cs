@@ -15,13 +15,13 @@ namespace Zh1Zh1.CSharpConsole.Service
 
         /// <summary>
         /// Idle timeout in seconds before stateful REPL compiler/executor sessions are evicted.
-        /// Defaults to 30 minutes (1800s).
+        /// Defaults to 6 hours (21600s).
         /// </summary>
-        public static double SessionIdleTimeoutSeconds { get; set; } = 1800.0;
+        public static double SessionIdleTimeoutSeconds { get; set; } = 21600.0;
 
         /// <summary>
         /// Maximum number of stateful REPL sessions retained concurrently before LRU eviction.
         /// </summary>
-        public static int MaxRetainedSessions { get; set; } = 32;
+        public static int MaxRetainedSessions { get; set; } = 1024;
     }
 }

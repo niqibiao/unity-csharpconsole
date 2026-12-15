@@ -1,3 +1,4 @@
+using System;
 using Zh1Zh1.CSharpConsole.Editor.Compiler;
 using Zh1Zh1.CSharpConsole.Executor;
 using Zh1Zh1.CSharpConsole.Service;
@@ -47,7 +48,18 @@ namespace Zh1Zh1.CSharpConsole.Editor
             EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
             EditorApplication.quitting -= ConsoleHttpService.Shutdown;
             EditorApplication.quitting += ConsoleHttpService.Shutdown;
+            AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoaded;
+            AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoaded;
             ConsoleHttpService.RegisterRefreshLifecycleCallbacks();
+        }
+
+        private static void OnAssemblyLoaded(object sender, AssemblyLoadEventArgs args)
+        {
+            var loaded = args?.LoadedAssembly;
+            if (loaded != null && !loaded.IsDynamic && !string.IsNullOrEmpty(loaded.Location))
+            {
+                SharedMetadataReferenceCache.NotifyExternalChange();
+            }
         }
 
         private static void OnPlayModeStateChanged(PlayModeStateChange state)

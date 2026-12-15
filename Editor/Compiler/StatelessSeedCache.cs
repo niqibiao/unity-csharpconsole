@@ -80,6 +80,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             public int ActiveBorrows;
             public bool Retired;
             public long LastUsedTicks;
+            public long LastVerifiedTicks;
 
             public SeedSlot(
                 SeedKey key,
@@ -98,7 +99,9 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 SeedIgnoreAccessibility = seedIgnoreAccessibility;
                 SeedStrictAccessibility = seedStrictAccessibility;
                 ActiveBorrows = 1; // 1 for cache residency
-                LastUsedTicks = Stopwatch.GetTimestamp();
+                var nowTicks = Stopwatch.GetTimestamp();
+                LastUsedTicks = nowTicks;
+                LastVerifiedTicks = nowTicks;
             }
 
             public CSharpCompilation ForkStatelessCompilation(SyntaxTree userTree, string uniqueScriptClassName, bool ignoreAccessibility)
@@ -326,9 +329,22 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 return true;
             }
 
+            var throttleTicks = SharedMetadataReferenceCache.CurrentStatThrottleTicks;
+            var nowTicks = Stopwatch.GetTimestamp();
+            if (throttleTicks > 0 && (nowTicks - Volatile.Read(ref slot.LastVerifiedTicks)) < throttleTicks)
+            {
+                return true;
+            }
+
             if (!Directory.Exists(dir))
             {
-                return !slot.Key.UseOnlyRuntimeReferences && (slot.CustomDirectoryDllPaths == null || slot.CustomDirectoryDllPaths.Length == 0);
+                if (!slot.Key.UseOnlyRuntimeReferences && (slot.CustomDirectoryDllPaths == null || slot.CustomDirectoryDllPaths.Length == 0))
+                {
+                    Volatile.Write(ref slot.LastVerifiedTicks, Stopwatch.GetTimestamp());
+                    return true;
+                }
+
+                return false;
             }
 
             var currentFiles = Directory.GetFiles(dir, "*.dll", SearchOption.AllDirectories);
@@ -349,6 +365,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 }
             }
 
+            Volatile.Write(ref slot.LastVerifiedTicks, Stopwatch.GetTimestamp());
             return true;
         }
 

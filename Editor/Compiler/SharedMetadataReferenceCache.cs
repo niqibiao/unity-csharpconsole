@@ -59,6 +59,8 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             }
         }
 
+        internal static long CurrentStatThrottleTicks => Volatile.Read(ref s_StatThrottleTicks);
+
         internal static double StatThrottleSeconds
         {
             get => Volatile.Read(ref s_StatThrottleTicks) / (double)Stopwatch.Frequency;
@@ -437,6 +439,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 Entry oldestEntry = null;
                 var oldestTicks = long.MaxValue;
 
+                // Pass 1: prefer evicting entries with RefCount == 1 (no external compiler/seed Lease).
                 foreach (var kvp in s_EntriesByPath)
                 {
                     if (excludePath != null && string.Equals(kvp.Key, excludePath, StringComparison.OrdinalIgnoreCase))
@@ -444,11 +447,31 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                         continue;
                     }
 
-                    if (kvp.Value.LastUsedTicks < oldestTicks)
+                    if (kvp.Value.RefCount == 1 && kvp.Value.LastUsedTicks < oldestTicks)
                     {
                         oldestTicks = kvp.Value.LastUsedTicks;
                         oldestKey = kvp.Key;
                         oldestEntry = kvp.Value;
+                    }
+                }
+
+                // Pass 2: fallback to global oldest only when every entry is currently held externally.
+                if (oldestKey == null)
+                {
+                    oldestTicks = long.MaxValue;
+                    foreach (var kvp in s_EntriesByPath)
+                    {
+                        if (excludePath != null && string.Equals(kvp.Key, excludePath, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+
+                        if (kvp.Value.LastUsedTicks < oldestTicks)
+                        {
+                            oldestTicks = kvp.Value.LastUsedTicks;
+                            oldestKey = kvp.Key;
+                            oldestEntry = kvp.Value;
+                        }
                     }
                 }
 

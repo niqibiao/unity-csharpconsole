@@ -62,8 +62,6 @@ namespace Zh1Zh1.CSharpConsole.Service
                 s_EnvelopeFactory,
                 BuildHealthResponseSnapshot,
                 WriteEnvelopeResponseAsync,
-                sessionId => s_ReplServiceRegistry.FetchEditorREPLCompiler(sessionId, s_EditorREPLCompilerGenerator),
-                (sessionId, runtimeDllPath) => s_ReplServiceRegistry.FetchRuntimeREPLCompiler(sessionId, runtimeDllPath, s_RuntimeREPLCompilerGenerator),
                 s_ReplServiceRegistry.FindRuntimeCompileSet,
                 sessionId => s_ReplServiceRegistry.BorrowEditorREPLCompiler(sessionId, s_EditorREPLCompilerGenerator),
                 (sessionId, runtimeDllPath) => s_ReplServiceRegistry.BorrowRuntimeREPLCompiler(sessionId, runtimeDllPath, s_RuntimeREPLCompilerGenerator));
@@ -544,18 +542,11 @@ namespace Zh1Zh1.CSharpConsole.Service
                         return CombineCompilerNotice(ephemeralNotice, ephemeralResult?.ToString());
                     }
 
-                    byte[] assemblyBytes;
-                    string scriptClassName;
-                    string errorMsg;
-                    string compilerNotice;
-                    using (var compilerLease = s_ReplServiceRegistry.BorrowEditorREPLCompiler(uuid, s_EditorREPLCompilerGenerator))
-                    {
-                        var compiler = compilerLease.Compiler;
-                        (assemblyBytes, scriptClassName, errorMsg) = compiler.Compile(code, defines, defaultUsing);
-                        compilerNotice = ConsumeCompilerNotice(compiler);
-                    }
+                    using var compilerLease = s_ReplServiceRegistry.BorrowEditorREPLCompiler(uuid, s_EditorREPLCompilerGenerator);
+                    var compiler = compilerLease.Compiler;
+                    var (assemblyBytes, scriptClassName, errorMsg) = compiler.Compile(code, defines, defaultUsing);
+                    var compilerNotice = ConsumeCompilerNotice(compiler);
 
-                    var executor = s_ReplServiceRegistry.FetchExecutor(uuid, s_EditorREPLExecutorGenerator);
                     if (!string.IsNullOrEmpty(errorMsg))
                     {
                         return $"Compile failed:\n{errorMsg}";
@@ -566,6 +557,7 @@ namespace Zh1Zh1.CSharpConsole.Service
                         return compilerNotice;
                     }
 
+                    var executor = s_ReplServiceRegistry.FetchExecutor(uuid, s_EditorREPLExecutorGenerator);
                     var evalResult = await executor.ExecuteAsync(assemblyBytes, scriptClassName);
                     return CombineCompilerNotice(compilerNotice, evalResult?.ToString());
                 });
@@ -586,12 +578,15 @@ namespace Zh1Zh1.CSharpConsole.Service
             var req = JsonUtility.FromJson<EditorREPLRequest>(message);
             if (req.ephemeral && !req.reset)
             {
-                await CompileStatelessAndRespond(context, () => CompileEditorStatelessInternal(req.content, req.defines, req.defaultUsing));
+                await CompileStatelessAndRespond(
+                    context,
+                    () => CompileEditorStatelessInternal(req.content, req.defines, req.defaultUsing),
+                    "EditorCompile");
                 return;
             }
 
             using var compilerLease = s_ReplServiceRegistry.BorrowEditorREPLCompiler(req.uuid, s_EditorREPLCompilerGenerator);
-            await CompileAndRespond(context, compilerLease.Compiler, req.content, req.defines, req.defaultUsing);
+            await CompileAndRespond(context, compilerLease.Compiler, req.content, req.defines, req.defaultUsing, "EditorCompile");
         }
 
         private static async Task ProcessRuntimeCompileOnly(HttpListenerContext context)
@@ -600,17 +595,21 @@ namespace Zh1Zh1.CSharpConsole.Service
             var req = JsonUtility.FromJson<CompileREPLRequest>(message);
             if (req.ephemeral && !req.reset)
             {
-                await CompileStatelessAndRespond(context, () => CompileRuntimeStatelessInternal(req.runtimeDllPath, req.content, req.defines, req.defaultUsing));
+                await CompileStatelessAndRespond(
+                    context,
+                    () => CompileRuntimeStatelessInternal(req.runtimeDllPath, req.content, req.defines, req.defaultUsing),
+                    "RuntimeCompile");
                 return;
             }
 
             using var compilerLease = s_ReplServiceRegistry.BorrowRuntimeREPLCompiler(req.uuid, req.runtimeDllPath, s_RuntimeREPLCompilerGenerator);
-            await CompileAndRespond(context, compilerLease.Compiler, req.content, req.defines, req.defaultUsing);
+            await CompileAndRespond(context, compilerLease.Compiler, req.content, req.defines, req.defaultUsing, "RuntimeCompile");
         }
 
         private static async Task CompileStatelessAndRespond(
             HttpListenerContext context,
-            Func<(byte[] assemblyBytes, string scriptClass, string errorMsg, string notice)> compileAction)
+            Func<(byte[] assemblyBytes, string scriptClass, string errorMsg, string notice)> compileAction,
+            string endpointName)
         {
             CompileOnlyResponse responseData;
             var compilerNotice = "";
@@ -635,10 +634,16 @@ namespace Zh1Zh1.CSharpConsole.Service
                 ? (string.IsNullOrEmpty(compilerNotice) ? "Compile succeeded" : compilerNotice)
                 : responseData.error;
             var envelope = s_EnvelopeFactory.CreateEnvelope(ok, "compile", ok ? "ok" : "compile_error", summary, "", JsonUtility.ToJson(responseData));
-            await WriteEnvelopeResponseAsync(context, envelope, "EditorCompile");
+            await WriteEnvelopeResponseAsync(context, envelope, endpointName);
         }
 
-        private static async Task CompileAndRespond(HttpListenerContext context, IREPLCompiler compiler, string code, string defines, string defaultUsing)
+        private static async Task CompileAndRespond(
+            HttpListenerContext context,
+            IREPLCompiler compiler,
+            string code,
+            string defines,
+            string defaultUsing,
+            string endpointName = "EditorCompile")
         {
             CompileOnlyResponse responseData;
             var compilerNotice = "";
@@ -663,7 +668,7 @@ namespace Zh1Zh1.CSharpConsole.Service
                 ? (string.IsNullOrEmpty(compilerNotice) ? "Compile succeeded" : compilerNotice)
                 : responseData.error;
             var envelope = s_EnvelopeFactory.CreateEnvelope(ok, "compile", ok ? "ok" : "compile_error", summary, "", JsonUtility.ToJson(responseData));
-            await WriteEnvelopeResponseAsync(context, envelope, "EditorCompile");
+            await WriteEnvelopeResponseAsync(context, envelope, endpointName);
         }
 #endif
 

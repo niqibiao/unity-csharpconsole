@@ -68,6 +68,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 
         private int m_SubmissionId;
         private CSharpCompilation m_PreviousCompilation;
+        private string m_SeedForkedFirstAssemblyName;
         private MetadataReference[] m_CachedReferences;
         private long m_CachedReferencesEpoch;
         private bool m_IncludeCompilerPluginReferences;
@@ -139,48 +140,79 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                     return default;
                 }
 
-                var refs = GetReferencesLocked();
-
                 var uniqueName = $"{m_AssemblyPrefix}{m_InstanceId}_{m_SubmissionId}";
                 var assemblyName = uniqueName;
                 var scriptClassName = uniqueName;
 
-                var compilation = CSharpCompilation.CreateScriptCompilation(
-                    assemblyName,
-                    tree,
-                    refs,
-                    BuildSubmissionOptions(scriptClassName, ignoreAccessibility: true),
-                    m_PreviousCompilation,
-                    typeof(object)
-                );
-
+                CSharpCompilation compilation;
+                Microsoft.CodeAnalysis.Emit.EmitResult result;
                 using var ms = new MemoryStream();
-                var result = compilation.Emit(ms);
                 string splitSubmissionHint = null;
-                if (!result.Success && HasAmbiguityErrors(result.Diagnostics))
+                var reuseStatelessSeed = m_PreviousCompilation == null;
+
+                if (reuseStatelessSeed)
                 {
-                    // Same-named internal types in two assemblies (e.g. DocumentFormat.OpenXml +
-                    // DocumentFormat.OpenXml.Framework polyfills) only become ambiguous (CS0433 etc.)
-                    // because accessibility is ignored; retry once with standard accessibility rules.
-                    var strictCompilation = CSharpCompilation.CreateScriptCompilation(
+                    // Pin underlying metadata leases for this stateful session (Submission#1+ and hot-reload tracking)
+                    // while sharing StatelessSeedCache's pre-bound ReferenceManager (~10.24 MiB) for Submission#0.
+                    _ = GetReferencesLocked();
+                    using var seedScope = BorrowSessionSeedLocked();
+                    compilation = seedScope.Slot.ForkStatelessCompilation(tree, scriptClassName, ignoreAccessibility: true);
+                    result = compilation.Emit(ms);
+                    if (!result.Success && HasAmbiguityErrors(result.Diagnostics))
+                    {
+                        var strictCompilation = seedScope.Slot.ForkStatelessCompilation(tree, scriptClassName, ignoreAccessibility: false);
+                        ms.SetLength(0);
+                        var strictResult = strictCompilation.Emit(ms);
+                        if (strictResult.Success)
+                        {
+                            compilation = strictCompilation;
+                            result = strictResult;
+                            RecordAccessibilityFallbackNoticeLocked();
+                        }
+                        else
+                        {
+                            splitSubmissionHint = BuildSplitSubmissionHint(result.Diagnostics, strictResult.Diagnostics);
+                        }
+                    }
+                }
+                else
+                {
+                    var refs = GetReferencesLocked();
+                    compilation = CSharpCompilation.CreateScriptCompilation(
                         assemblyName,
                         tree,
                         refs,
-                        BuildSubmissionOptions(scriptClassName, ignoreAccessibility: false),
+                        BuildSubmissionOptions(scriptClassName, ignoreAccessibility: true),
                         m_PreviousCompilation,
                         typeof(object)
                     );
-                    ms.SetLength(0);
-                    var strictResult = strictCompilation.Emit(ms);
-                    if (strictResult.Success)
+
+                    result = compilation.Emit(ms);
+                    if (!result.Success && HasAmbiguityErrors(result.Diagnostics))
                     {
-                        compilation = strictCompilation;
-                        result = strictResult;
-                        RecordAccessibilityFallbackNoticeLocked();
-                    }
-                    else
-                    {
-                        splitSubmissionHint = BuildSplitSubmissionHint(result.Diagnostics, strictResult.Diagnostics);
+                        // Same-named internal types in two assemblies (e.g. DocumentFormat.OpenXml +
+                        // DocumentFormat.OpenXml.Framework polyfills) only become ambiguous (CS0433 etc.)
+                        // because accessibility is ignored; retry once with standard accessibility rules.
+                        var strictCompilation = CSharpCompilation.CreateScriptCompilation(
+                            assemblyName,
+                            tree,
+                            refs,
+                            BuildSubmissionOptions(scriptClassName, ignoreAccessibility: false),
+                            m_PreviousCompilation,
+                            typeof(object)
+                        );
+                        ms.SetLength(0);
+                        var strictResult = strictCompilation.Emit(ms);
+                        if (strictResult.Success)
+                        {
+                            compilation = strictCompilation;
+                            result = strictResult;
+                            RecordAccessibilityFallbackNoticeLocked();
+                        }
+                        else
+                        {
+                            splitSubmissionHint = BuildSplitSubmissionHint(result.Diagnostics, strictResult.Diagnostics);
+                        }
                     }
                 }
 
@@ -196,12 +228,19 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                     return (null, null, resultMsg);
                 }
 
+                if (reuseStatelessSeed)
+                {
+                    m_SeedForkedFirstAssemblyName = assemblyName;
+                }
+
                 CacheUsingsLocked(root);
                 m_SubmissionId++;
                 Volatile.Write(ref m_PreviousCompilation, compilation);
 
-                var assemblyBytes = ms.ToArray();
-                assemblyBytes = PostProcess(assemblyBytes);
+                var assemblyBytes = PostProcess(
+                    ms.ToArray(),
+                    overrideAssemblyName: reuseStatelessSeed ? assemblyName : null,
+                    remapSeedAssemblyName: reuseStatelessSeed ? null : m_SeedForkedFirstAssemblyName);
                 return (assemblyBytes, scriptClassName, null);
             }
         }
@@ -332,6 +371,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 
                 m_Disposed = true;
                 Volatile.Write(ref m_PreviousCompilation, null);
+                m_SeedForkedFirstAssemblyName = null;
                 m_CachedReferences = null;
                 m_PendingNotice = null;
                 m_CachedUsingLines.Clear();
@@ -353,7 +393,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             }
         }
 
-        private static byte[] PostProcess(byte[] rawAssembly, string overrideAssemblyName = null)
+        private static byte[] PostProcess(byte[] rawAssembly, string overrideAssemblyName = null, string remapSeedAssemblyName = null)
         {
             using var module = ModuleDefMD.Load(rawAssembly, new ModuleCreationOptions { TryToLoadPdbFromDisk = false });
 
@@ -361,6 +401,17 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             {
                 module.Assembly.Name = overrideAssemblyName;
                 module.Name = overrideAssemblyName + ".dll";
+            }
+
+            if (!string.IsNullOrEmpty(remapSeedAssemblyName))
+            {
+                foreach (var asmRef in module.GetAssemblyRefs())
+                {
+                    if (asmRef != null && string.Equals((string)asmRef.Name, StatelessSeedCache.SeedAssemblyName, StringComparison.Ordinal))
+                    {
+                        asmRef.Name = remapSeedAssemblyName;
+                    }
+                }
             }
 
             var namedArg = new CANamedArgument(
@@ -412,13 +463,27 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 
         internal static void EnsureIgnoreAccessibilityOption(CSharpCompilationOptions options)
         {
-            if (options == null || s_TopLevelBinderFlags == null)
+            if (options == null)
             {
                 return;
             }
 
-            var currentValue = s_TopLevelBinderFlags.GetValue(options);
-            if (currentValue is uint flags && flags == ((uint)1 << 22))
+            if (s_GetTopLevelBinderFlags != null)
+            {
+                if (s_GetTopLevelBinderFlags(options) == IgnoreAccessibilityBinderFlag)
+                {
+                    return;
+                }
+            }
+            else if (s_TopLevelBinderFlags != null)
+            {
+                var currentValue = s_TopLevelBinderFlags.GetValue(options);
+                if (currentValue is uint flags && flags == IgnoreAccessibilityBinderFlag)
+                {
+                    return;
+                }
+            }
+            else
             {
                 return;
             }
@@ -510,6 +575,17 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 
         private List<Diagnostic> GetUsingValidationErrorsLocked(SyntaxTree tree, bool ignoreAccessibility)
         {
+            if (m_PreviousCompilation == null)
+            {
+                _ = GetReferencesLocked();
+                using var seedScope = BorrowSessionSeedLocked();
+                return seedScope.Slot
+                    .ForkStatelessCompilation(tree, "UsingValidation", ignoreAccessibility)
+                    .GetDiagnostics()
+                    .Where(d => d.Severity == DiagnosticSeverity.Error)
+                    .ToList();
+            }
+
             var compilation = CSharpCompilation.CreateScriptCompilation(
                 "UsingValidation",
                 tree,
@@ -519,6 +595,19 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 typeof(object));
 
             return compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
+        }
+
+        private StatelessSeedCache.SeedBorrowScope BorrowSessionSeedLocked()
+        {
+            var normalizedDir = NormalizeOptionalDirectoryPath(m_RuntimeDllPath);
+            var seedKey = new StatelessSeedCache.SeedKey(
+                m_UseOnlyRuntimeReferences,
+                normalizedDir,
+                m_IncludeCompilerPluginReferences);
+            return StatelessSeedCache.BorrowOrBuild(
+                seedKey,
+                () => AcquireReferenceSet(m_UseOnlyRuntimeReferences, m_RuntimeDllPath, m_IncludeCompilerPluginReferences),
+                BuildSubmissionOptions);
         }
 
         private static bool IsOnlyUsings(CompilationUnitSyntax root)
@@ -797,7 +886,9 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             return text.IndexOf("Microsoft.CodeAnalysis", StringComparison.Ordinal) >= 0
                 || text.IndexOf("dnlib", StringComparison.Ordinal) >= 0
                 || text.IndexOf("System.Reflection.Metadata", StringComparison.Ordinal) >= 0
-                || text.IndexOf("System.Collections.Immutable", StringComparison.Ordinal) >= 0;
+                || text.IndexOf("System.Collections.Immutable", StringComparison.Ordinal) >= 0
+                || text.IndexOf("System.Runtime.CompilerServices.Unsafe", StringComparison.Ordinal) >= 0
+                || text.IndexOf("Unsafe.", StringComparison.Ordinal) >= 0;
         }
 
         private static bool IsPrivateCompilerPluginAssembly(string assemblySimpleName, string dllPath)
@@ -879,15 +970,51 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             }
         }
 
+        private const uint IgnoreAccessibilityBinderFlag = (uint)1 << 22;
+
         // https://www.strathweb.com/2018/10/no-internalvisibleto-no-problem-bypassing-c-visibility-rules-with-roslyn/
         private static readonly PropertyInfo s_TopLevelBinderFlags =
             typeof(CSharpCompilationOptions).GetProperty("TopLevelBinderFlags", BindingFlags.Instance | BindingFlags.NonPublic);
 
+        private static readonly Func<CSharpCompilationOptions, uint> s_GetTopLevelBinderFlags =
+            CreateTopLevelBinderFlagsGetter();
+
+        private static readonly Action<CSharpCompilationOptions, uint> s_SetTopLevelBinderFlags =
+            CreateTopLevelBinderFlagsSetter();
+
+        private static Func<CSharpCompilationOptions, uint> CreateTopLevelBinderFlagsGetter()
+        {
+            var getter = s_TopLevelBinderFlags?.GetGetMethod(nonPublic: true);
+            if (getter == null)
+            {
+                return null;
+            }
+
+            return Delegate.CreateDelegate(typeof(Func<CSharpCompilationOptions, uint>), getter, throwOnBindFailure: false)
+                as Func<CSharpCompilationOptions, uint>;
+        }
+
+        private static Action<CSharpCompilationOptions, uint> CreateTopLevelBinderFlagsSetter()
+        {
+            var setter = s_TopLevelBinderFlags?.GetSetMethod(nonPublic: true);
+            if (setter == null)
+            {
+                return null;
+            }
+
+            return Delegate.CreateDelegate(typeof(Action<CSharpCompilationOptions, uint>), setter, throwOnBindFailure: false)
+                as Action<CSharpCompilationOptions, uint>;
+        }
+
         private static void SetIgnoreAccessibility(CSharpCompilationOptions options)
         {
-            if (s_TopLevelBinderFlags != null)
+            if (s_SetTopLevelBinderFlags != null)
             {
-                s_TopLevelBinderFlags.SetValue(options, (uint)1 << 22);
+                s_SetTopLevelBinderFlags(options, IgnoreAccessibilityBinderFlag);
+            }
+            else if (s_TopLevelBinderFlags != null)
+            {
+                s_TopLevelBinderFlags.SetValue(options, IgnoreAccessibilityBinderFlag);
             }
             else
             {
@@ -939,18 +1066,32 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 var tree = CSharpSyntaxTree.ParseText(fullCode, parseOptions);
 
                 var prevCompilation = Volatile.Read(ref m_PreviousCompilation);
-                var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
-                    .WithMetadataImportOptions(MetadataImportOptions.All)
-                    .WithAllowUnsafe(true);
-                SetIgnoreAccessibility(options);
+                if (prevCompilation == null)
+                {
+                    _ = GetReferencesLocked();
+                }
 
-                var compilation = CSharpCompilation.CreateScriptCompilation(
-                    "CompletionTemp",
-                    tree,
-                    GetReferencesLocked(),
-                    options,
-                    prevCompilation,
-                    typeof(object));
+                using var seedScope = prevCompilation == null ? BorrowSessionSeedLocked() : null;
+                CSharpCompilation compilation;
+                if (prevCompilation == null)
+                {
+                    compilation = seedScope.Slot.ForkStatelessCompilation(tree, "CompletionTemp", ignoreAccessibility: true);
+                }
+                else
+                {
+                    var options = new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)
+                        .WithMetadataImportOptions(MetadataImportOptions.All)
+                        .WithAllowUnsafe(true);
+                    SetIgnoreAccessibility(options);
+
+                    compilation = CSharpCompilation.CreateScriptCompilation(
+                        "CompletionTemp",
+                        tree,
+                        GetReferencesLocked(),
+                        options,
+                        prevCompilation,
+                        typeof(object));
+                }
 
                 var semanticModel = compilation.GetSemanticModel(tree);
 

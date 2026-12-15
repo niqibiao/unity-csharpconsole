@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Net;
 using System.Threading.Tasks;
-using Zh1Zh1.CSharpConsole.Interface;
 
 namespace Zh1Zh1.CSharpConsole.Service.Internal
 {
@@ -12,20 +11,16 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             HttpEnvelopeFactory envelopeFactory,
             Func<HealthResponse> buildHealthResponseSnapshot,
             Func<HttpListenerContext, HttpResponseEnvelope, string, Task> writeEnvelopeResponseAsync,
-            Func<string, IREPLCompiler> fetchEditorReplCompiler,
-            Func<string, string, IREPLCompiler> fetchRuntimeReplCompiler,
             Func<string, string> findRuntimeCompileSet,
-            Func<string, CompilerBorrowScope> borrowEditorReplCompiler = null,
-            Func<string, string, CompilerBorrowScope> borrowRuntimeReplCompiler = null)
+            Func<string, CompilerBorrowScope> borrowEditorReplCompiler,
+            Func<string, string, CompilerBorrowScope> borrowRuntimeReplCompiler)
         {
-            EnvelopeFactory = envelopeFactory;
-            BuildHealthResponseSnapshot = buildHealthResponseSnapshot;
-            WriteEnvelopeResponseAsync = writeEnvelopeResponseAsync;
-            FetchEditorReplCompiler = fetchEditorReplCompiler;
-            FetchRuntimeReplCompiler = fetchRuntimeReplCompiler;
-            FindRuntimeCompileSet = findRuntimeCompileSet;
-            BorrowEditorReplCompiler = borrowEditorReplCompiler;
-            BorrowRuntimeReplCompiler = borrowRuntimeReplCompiler;
+            EnvelopeFactory = envelopeFactory ?? throw new ArgumentNullException(nameof(envelopeFactory));
+            BuildHealthResponseSnapshot = buildHealthResponseSnapshot ?? throw new ArgumentNullException(nameof(buildHealthResponseSnapshot));
+            WriteEnvelopeResponseAsync = writeEnvelopeResponseAsync ?? throw new ArgumentNullException(nameof(writeEnvelopeResponseAsync));
+            FindRuntimeCompileSet = findRuntimeCompileSet ?? throw new ArgumentNullException(nameof(findRuntimeCompileSet));
+            BorrowEditorReplCompiler = borrowEditorReplCompiler ?? throw new ArgumentNullException(nameof(borrowEditorReplCompiler));
+            BorrowRuntimeReplCompiler = borrowRuntimeReplCompiler ?? throw new ArgumentNullException(nameof(borrowRuntimeReplCompiler));
         }
 
         public HttpEnvelopeFactory EnvelopeFactory { get; }
@@ -33,10 +28,6 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
         public Func<HealthResponse> BuildHealthResponseSnapshot { get; }
 
         public Func<HttpListenerContext, HttpResponseEnvelope, string, Task> WriteEnvelopeResponseAsync { get; }
-
-        public Func<string, IREPLCompiler> FetchEditorReplCompiler { get; }
-
-        public Func<string, string, IREPLCompiler> FetchRuntimeReplCompiler { get; }
 
         public Func<string, string> FindRuntimeCompileSet { get; }
 

@@ -47,8 +47,8 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
 
     internal sealed class ReplServiceRegistry
     {
-        public const double DEFAULT_IDLE_TIMEOUT_SECONDS = 1800.0; // 30 minutes
-        public const int DEFAULT_MAX_SESSIONS = 32;
+        public const double DEFAULT_IDLE_TIMEOUT_SECONDS = 21600.0; // 6 hours
+        public const int DEFAULT_MAX_SESSIONS = 1024;
 
         private readonly object _syncRoot = new object();
         private readonly Dictionary<(string uuid, string path), IREPLExecutor> _executors =
@@ -147,12 +147,6 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
         /// before a runtime session's first submission lands here, and must not become the
         /// compiler that submission gets when it compiles against no set.
         /// </summary>
-        public IREPLCompiler FetchEditorREPLCompiler(string uuid, Func<IREPLCompiler> generator)
-        {
-            using var scope = BorrowEditorREPLCompiler(uuid, generator);
-            return scope.Compiler;
-        }
-
         public CompilerBorrowScope BorrowEditorREPLCompiler(string uuid, Func<IREPLCompiler> generator)
         {
             if (generator == null)
@@ -195,12 +189,6 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
 
             DisposeAllOutsideLock(toDispose);
             return executor;
-        }
-
-        public IREPLCompiler FetchRuntimeREPLCompiler(string uuid, string runtimeDllPath, Func<string, IREPLCompiler> generator)
-        {
-            using var scope = BorrowRuntimeREPLCompiler(uuid, runtimeDllPath, generator);
-            return scope.Compiler;
         }
 
         public CompilerBorrowScope BorrowRuntimeREPLCompiler(string uuid, string runtimeDllPath, Func<string, IREPLCompiler> generator)
@@ -321,6 +309,10 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             lock (_syncRoot)
             {
                 removed = RemoveAndRetireCompilerLocked((normalizedId, null), ref toDispose);
+                if (removed)
+                {
+                    PruneAccessTimeIfEmptyLocked(normalizedId);
+                }
             }
 
             DisposeAllOutsideLock(toDispose);
@@ -343,6 +335,8 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                     {
                         toDispose = new List<IDisposable> { disposable };
                     }
+
+                    PruneAccessTimeIfEmptyLocked(normalizedId);
                 }
                 else
                 {
@@ -395,6 +389,13 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             return removedAny;
         }
 
+        /// <summary>
+        /// Lists addressable named REPL sessions with live compiler or executor state.
+        /// Anonymous requests (<c>sessionId == ""</c>) are tracked in <c>_lastAccessTimes</c>
+        /// (included in <see cref="SessionCount"/>) so LRU/TTL eviction reclaims them,
+        /// but are excluded here because <c>session/inspect</c> and <c>session/reset</c>
+        /// require a non-empty <c>sessionId</c>.
+        /// </summary>
         public List<SessionStateInfo> ListSessions()
         {
             var states = new Dictionary<string, SessionStateInfo>(StringComparer.Ordinal);
@@ -456,6 +457,8 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                         RemoveAndRetireCompilerLocked(keysToRemove[i], ref toDispose);
                     }
                 }
+
+                PruneAccessTimeIfEmptyLocked(normalizedId);
             }
 
             DisposeAllOutsideLock(toDispose);
@@ -565,17 +568,23 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                 return;
             }
 
-            IDisposable toDispose = null;
+            List<IDisposable> toDispose = null;
             lock (_syncRoot)
             {
                 slot.ActiveBorrows--;
-                if (slot.Retired && slot.ActiveBorrows <= 0)
+                if (slot.Retired && slot.ActiveBorrows <= 0 && slot.Compiler is IDisposable retiredDisposable)
                 {
-                    toDispose = slot.Compiler as IDisposable;
+                    toDispose ??= new List<IDisposable>();
+                    toDispose.Add(retiredDisposable);
+                }
+
+                if (slot.ActiveBorrows == 0 && _lastAccessTimes.Count > EffectiveMaxSessions)
+                {
+                    TrimSessionsToLimitLocked(EffectiveMaxSessions, excludeSessionId: null, ref toDispose);
                 }
             }
 
-            SafeDispose(toDispose);
+            DisposeAllOutsideLock(toDispose);
         }
 
         private CompilerBorrowScope BorrowOrCreateCompiler(
@@ -640,15 +649,20 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                 return;
             }
 
-            var maxSessions = EffectiveMaxSessions;
-            while (_lastAccessTimes.Count >= maxSessions)
+            var targetBeforeInsert = Math.Max(0, EffectiveMaxSessions - 1);
+            TrimSessionsToLimitLocked(targetBeforeInsert, incomingSessionId, ref toDispose);
+        }
+
+        private void TrimSessionsToLimitLocked(int maxAllowedCount, string excludeSessionId, ref List<IDisposable> toDispose)
+        {
+            while (_lastAccessTimes.Count > maxAllowedCount)
             {
                 string victimSession = null;
                 var oldestAccess = double.MaxValue;
 
                 foreach (var kvp in _lastAccessTimes)
                 {
-                    if (string.Equals(kvp.Key, incomingSessionId, StringComparison.Ordinal))
+                    if (excludeSessionId != null && string.Equals(kvp.Key, excludeSessionId, StringComparison.Ordinal))
                     {
                         continue;
                     }
@@ -667,12 +681,32 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
 
                 if (victimSession == null)
                 {
-                    // All retained sessions currently have active in-flight compiles; allow transient burst.
+                    // All remaining sessions currently have active in-flight compiles; allow transient burst.
                     break;
                 }
 
                 ResetSessionStateLocked(victimSession, ref toDispose);
             }
+        }
+
+        private void PruneAccessTimeIfEmptyLocked(string normalizedSessionId)
+        {
+            if (_executors.ContainsKey((normalizedSessionId, ""))
+                || _runtimeCompileSets.ContainsKey(normalizedSessionId)
+                || _runtimeBuildGuids.ContainsKey(normalizedSessionId))
+            {
+                return;
+            }
+
+            foreach (var key in _compilers.Keys)
+            {
+                if (string.Equals(key.uuid, normalizedSessionId, StringComparison.Ordinal))
+                {
+                    return;
+                }
+            }
+
+            _lastAccessTimes.Remove(normalizedSessionId);
         }
 
         private bool HasActiveBorrowsForSessionLocked(string sessionId)

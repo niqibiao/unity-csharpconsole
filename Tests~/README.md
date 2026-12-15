@@ -10,14 +10,18 @@ Copy a script to the consuming project's `Temp/CSharpConsole/AgentScratch/`, the
   replacement and skip changes, compiler invalidation, explicit overrides, and
   session cleanup. It uses an independent registry and removes its unique
   compile-set store fixtures in `finally`.
-- `SessionMemoryLeakRegression.cs` checks cross-session `SharedMetadataReferenceCache`
-  deduplication across 50 stateful compilers, bounded LRU (`<= 32`) and idle
-  session eviction (including empty session IDs), stateless `ephemeral`
-  compilation and `REPLExecutor.ExecuteEphemeralAsync` (`new object[2]`) with
-  `< 1 MiB/call` `StatelessSeedCache` `ReferenceManager` reuse, hot-overwritten
-  DLL retirement and deterministic `AssemblyMetadata.Dispose()`, multi-threaded
-  `CompilerBorrowScope` vs concurrent eviction race safety, and zero-residue
-  cache teardown.
+- `SessionMemoryLeakRegression.cs` checks default session retention settings
+  (`1024` sessions / `21600s` idle TTL), cross-session `SharedMetadataReferenceCache`
+  deduplication and `StatelessSeedCache` `Submission#0` reuse (`< 1 MiB/session`)
+  across 55 stateful compilers (plus `Submission#0 -> #1` state chaining),
+  `REPLExecutor` lazy growth (`8 -> 16 -> 32` slots) and `Dispose()`
+  `ObjectDisposedException` enforcement, isolated `ReplServiceRegistry(32, 1800.0)`
+  bounded LRU, post-burst capacity shrink on lease release, and idle eviction
+  (including empty session IDs), stateless `ephemeral` compilation (`< 1 MiB/call`),
+  on-demand `System.Runtime.CompilerServices.Unsafe` plugin reference loading,
+  hot-overwritten DLL retirement and deterministic `AssemblyMetadata.Dispose()`,
+  multi-threaded `CompilerBorrowScope` vs concurrent eviction race safety, and
+  zero-residue cache teardown.
 
 The build-record and reference scripts create isolated fixtures under the
 consuming project's `Temp/`. The session script cleans up its own unique entries

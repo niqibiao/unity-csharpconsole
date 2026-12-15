@@ -32,14 +32,10 @@ namespace Zh1Zh1.CSharpConsole.Service.Endpoints
                     : _dependencies.FindRuntimeCompileSet(req.uuid);
 
                 using var compilerLease = runtimeDllPath != null
-                    ? _dependencies.BorrowRuntimeReplCompiler?.Invoke(req.uuid, runtimeDllPath)
-                    : _dependencies.BorrowEditorReplCompiler?.Invoke(req.uuid);
+                    ? _dependencies.BorrowRuntimeReplCompiler(req.uuid, runtimeDllPath)
+                    : _dependencies.BorrowEditorReplCompiler(req.uuid);
 
-                var compiler = compilerLease != null
-                    ? compilerLease.Compiler
-                    : (runtimeDllPath != null
-                        ? _dependencies.FetchRuntimeReplCompiler(req.uuid, runtimeDllPath)
-                        : _dependencies.FetchEditorReplCompiler(req.uuid));
+                var compiler = compilerLease?.Compiler;
 
                 if (compiler is IREPLCompletionProvider completionProvider)
                 {
