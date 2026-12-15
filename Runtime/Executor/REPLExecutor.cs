@@ -12,11 +12,11 @@ namespace Zh1Zh1.CSharpConsole.Executor
     /// </summary>
     public class REPLExecutor : IREPLExecutor, IDisposable
     {
-        public const int InitialSubmissionCapacity = 8;
-        public const int MaxSubmissionCapacity = REPLExecutorLimits.MAX_SUBMISSION_ID + 1;
+        public const int INITIAL_SUBMISSION_CAPACITY = 8;
+        public const int MAX_SUBMISSION_CAPACITY = REPLExecutorLimits.MAX_SUBMISSION_ID + 1;
 
         private readonly object m_SyncLock = new object();
-        private object[] m_SubmissionArray = new object[InitialSubmissionCapacity];
+        private object[] m_SubmissionArray = new object[INITIAL_SUBMISSION_CAPACITY];
         private int m_FallbackSubmissionId;
         private bool m_Disposed;
 
@@ -101,23 +101,23 @@ namespace Zh1Zh1.CSharpConsole.Executor
 
             // Roslyn reserves slot 0 for globals and writes Submission#{submissionId} into slot (submissionId + 1).
             var requiredSlot = submissionId + 1;
-            var requiredLength = requiredSlot >= MaxSubmissionCapacity
-                ? MaxSubmissionCapacity
+            var requiredLength = requiredSlot >= MAX_SUBMISSION_CAPACITY
+                ? MAX_SUBMISSION_CAPACITY
                 : Math.Max(2, requiredSlot + 1);
 
             if (m_SubmissionArray.Length < requiredLength)
             {
                 var nextCapacity = m_SubmissionArray.Length;
-                while (nextCapacity < requiredLength && nextCapacity < MaxSubmissionCapacity)
+                while (nextCapacity < requiredLength && nextCapacity < MAX_SUBMISSION_CAPACITY)
                 {
-                    nextCapacity = nextCapacity > (MaxSubmissionCapacity / 2)
-                        ? MaxSubmissionCapacity
+                    nextCapacity = nextCapacity > (MAX_SUBMISSION_CAPACITY / 2)
+                        ? MAX_SUBMISSION_CAPACITY
                         : nextCapacity * 2;
                 }
 
-                if (nextCapacity > MaxSubmissionCapacity)
+                if (nextCapacity > MAX_SUBMISSION_CAPACITY)
                 {
-                    nextCapacity = MaxSubmissionCapacity;
+                    nextCapacity = MAX_SUBMISSION_CAPACITY;
                 }
 
                 Array.Resize(ref m_SubmissionArray, nextCapacity);

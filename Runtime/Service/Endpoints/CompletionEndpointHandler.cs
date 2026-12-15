@@ -30,12 +30,10 @@ namespace Zh1Zh1.CSharpConsole.Service.Endpoints
                 var runtimeDllPath = !string.IsNullOrEmpty(req.runtimeDllPath)
                     ? req.runtimeDllPath
                     : _dependencies.FindRuntimeCompileSet(req.uuid);
-
                 using var compilerLease = runtimeDllPath != null
                     ? _dependencies.BorrowRuntimeReplCompiler(req.uuid, runtimeDllPath)
                     : _dependencies.BorrowEditorReplCompiler(req.uuid);
-
-                var compiler = compilerLease?.Compiler;
+                IREPLCompiler compiler = compilerLease?.Compiler;
 
                 if (compiler is IREPLCompletionProvider completionProvider)
                 {

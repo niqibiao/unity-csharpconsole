@@ -19,14 +19,14 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
     /// </summary>
     internal static class SharedMetadataReferenceCache
     {
-        public const int DefaultMaxCachedAssemblies = 1024;
+        public const int DEFAULT_MAX_CACHED_ASSEMBLIES = 1024;
 
         private static readonly object s_Lock = new object();
         private static readonly Dictionary<string, Entry> s_EntriesByPath =
             new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
         private static readonly long s_DefaultStatThrottleTicks = Stopwatch.Frequency; // 1.0 second
 
-        private static int s_MaxCachedAssemblies = DefaultMaxCachedAssemblies;
+        private static int s_MaxCachedAssemblies = DEFAULT_MAX_CACHED_ASSEMBLIES;
         private static long s_StatThrottleTicks = s_DefaultStatThrottleTicks;
         private static long s_CacheEpoch = 1;
         private static int s_ActiveMetadataCount;
@@ -159,24 +159,24 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         /// </summary>
         internal sealed class Lease : IDisposable
         {
-            private Entry _entry;
-            private int _disposed;
+            private Entry m_Entry;
+            private int m_Disposed;
 
             internal Lease(Entry entry)
             {
-                _entry = entry ?? throw new ArgumentNullException(nameof(entry));
+                m_Entry = entry ?? throw new ArgumentNullException(nameof(entry));
             }
 
-            public string FullPath => _entry?.FullPath ?? string.Empty;
+            public string FullPath => m_Entry?.FullPath ?? "";
 
-            public FileStamp Stamp => _entry != null ? _entry.Stamp : default;
+            public FileStamp Stamp => m_Entry != null ? m_Entry.Stamp : default;
 
             public PortableExecutableReference Reference
             {
                 get
                 {
-                    var entry = Volatile.Read(ref _entry);
-                    if (entry == null || Volatile.Read(ref _disposed) != 0)
+                    var entry = Volatile.Read(ref m_Entry);
+                    if (entry == null || Volatile.Read(ref m_Disposed) != 0)
                     {
                         throw new ObjectDisposedException(nameof(Lease));
                     }
@@ -189,7 +189,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             {
                 get
                 {
-                    var entry = _entry;
+                    var entry = m_Entry;
                     if (entry == null)
                     {
                         return 0;
@@ -206,7 +206,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             {
                 get
                 {
-                    var entry = _entry;
+                    var entry = m_Entry;
                     if (entry == null)
                     {
                         return true;
@@ -221,12 +221,12 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 
             public void Dispose()
             {
-                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                if (Interlocked.Exchange(ref m_Disposed, 1) != 0)
                 {
                     return;
                 }
 
-                var entry = Interlocked.Exchange(ref _entry, null);
+                var entry = Interlocked.Exchange(ref m_Entry, null);
                 if (entry != null)
                 {
                     ReleaseEntry(entry);
@@ -426,7 +426,11 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             entry.RefCount--; // Drop cache table residency reference
             if (entry.RefCount <= 0)
             {
-                toDispose ??= new List<AssemblyMetadata>();
+                if (toDispose == null)
+                {
+                    toDispose = new List<AssemblyMetadata>();
+                }
+
                 toDispose.Add(entry.Metadata);
             }
         }

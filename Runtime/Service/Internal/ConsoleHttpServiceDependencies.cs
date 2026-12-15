@@ -11,16 +11,16 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             HttpEnvelopeFactory envelopeFactory,
             Func<HealthResponse> buildHealthResponseSnapshot,
             Func<HttpListenerContext, HttpResponseEnvelope, string, Task> writeEnvelopeResponseAsync,
-            Func<string, string> findRuntimeCompileSet,
             Func<string, CompilerBorrowScope> borrowEditorReplCompiler,
-            Func<string, string, CompilerBorrowScope> borrowRuntimeReplCompiler)
+            Func<string, string, CompilerBorrowScope> borrowRuntimeReplCompiler,
+            Func<string, string> findRuntimeCompileSet)
         {
-            EnvelopeFactory = envelopeFactory ?? throw new ArgumentNullException(nameof(envelopeFactory));
-            BuildHealthResponseSnapshot = buildHealthResponseSnapshot ?? throw new ArgumentNullException(nameof(buildHealthResponseSnapshot));
-            WriteEnvelopeResponseAsync = writeEnvelopeResponseAsync ?? throw new ArgumentNullException(nameof(writeEnvelopeResponseAsync));
-            FindRuntimeCompileSet = findRuntimeCompileSet ?? throw new ArgumentNullException(nameof(findRuntimeCompileSet));
-            BorrowEditorReplCompiler = borrowEditorReplCompiler ?? throw new ArgumentNullException(nameof(borrowEditorReplCompiler));
-            BorrowRuntimeReplCompiler = borrowRuntimeReplCompiler ?? throw new ArgumentNullException(nameof(borrowRuntimeReplCompiler));
+            EnvelopeFactory = envelopeFactory;
+            BuildHealthResponseSnapshot = buildHealthResponseSnapshot;
+            WriteEnvelopeResponseAsync = writeEnvelopeResponseAsync;
+            BorrowEditorReplCompiler = borrowEditorReplCompiler;
+            BorrowRuntimeReplCompiler = borrowRuntimeReplCompiler;
+            FindRuntimeCompileSet = findRuntimeCompileSet;
         }
 
         public HttpEnvelopeFactory EnvelopeFactory { get; }
@@ -29,11 +29,11 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
 
         public Func<HttpListenerContext, HttpResponseEnvelope, string, Task> WriteEnvelopeResponseAsync { get; }
 
-        public Func<string, string> FindRuntimeCompileSet { get; }
-
         public Func<string, CompilerBorrowScope> BorrowEditorReplCompiler { get; }
 
         public Func<string, string, CompilerBorrowScope> BorrowRuntimeReplCompiler { get; }
+
+        public Func<string, string> FindRuntimeCompileSet { get; }
 
         public static async Task<string> ReadRequestBodyAsync(HttpListenerContext context)
         {

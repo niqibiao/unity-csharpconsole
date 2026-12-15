@@ -21,14 +21,14 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
     internal static class StatelessSeedCache
     {
         public const string SeedAssemblyName = "CSharpConsole_StatelessSeed";
-        public const int DefaultMaxCachedSeeds = 4;
+        public const int DEFAULT_MAX_CACHED_SEEDS = 4;
 
         private static readonly object s_Lock = new object();
         private static readonly SyntaxTree s_EmptyScriptTree =
-            CSharpSyntaxTree.ParseText(string.Empty, new CSharpParseOptions(kind: SourceCodeKind.Script));
+            CSharpSyntaxTree.ParseText("", new CSharpParseOptions(kind: SourceCodeKind.Script));
 
         private static readonly Dictionary<SeedKey, SeedSlot> s_Seeds = new Dictionary<SeedKey, SeedSlot>();
-        private static int s_MaxCachedSeeds = DefaultMaxCachedSeeds;
+        private static int s_MaxCachedSeeds = DEFAULT_MAX_CACHED_SEEDS;
 
         internal readonly struct SeedKey : IEquatable<SeedKey>
         {
@@ -39,7 +39,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             public SeedKey(bool useOnlyRuntimeReferences, string normalizedRuntimeDllPath, bool includeCompilerPluginReferences)
             {
                 UseOnlyRuntimeReferences = useOnlyRuntimeReferences;
-                NormalizedRuntimeDllPath = normalizedRuntimeDllPath ?? string.Empty;
+                NormalizedRuntimeDllPath = normalizedRuntimeDllPath ?? "";
                 IncludeCompilerPluginReferences = includeCompilerPluginReferences;
             }
 
@@ -134,20 +134,20 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 
         internal sealed class SeedBorrowScope : IDisposable
         {
-            private SeedSlot _slot;
-            private int _disposed;
+            private SeedSlot m_Slot;
+            private int m_Disposed;
 
             public SeedBorrowScope(SeedSlot slot)
             {
-                _slot = slot ?? throw new ArgumentNullException(nameof(slot));
+                m_Slot = slot ?? throw new ArgumentNullException(nameof(slot));
             }
 
             public SeedSlot Slot
             {
                 get
                 {
-                    var slot = Volatile.Read(ref _slot);
-                    if (slot == null || Volatile.Read(ref _disposed) != 0)
+                    var slot = Volatile.Read(ref m_Slot);
+                    if (slot == null || Volatile.Read(ref m_Disposed) != 0)
                     {
                         throw new ObjectDisposedException(nameof(SeedBorrowScope));
                     }
@@ -158,12 +158,12 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 
             public void Dispose()
             {
-                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                if (Interlocked.Exchange(ref m_Disposed, 1) != 0)
                 {
                     return;
                 }
 
-                var slot = Interlocked.Exchange(ref _slot, null);
+                var slot = Interlocked.Exchange(ref m_Slot, null);
                 if (slot != null)
                 {
                     ReleaseBorrow(slot);
@@ -241,8 +241,8 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                     returnType: typeof(object));
 
                 // Pre-bind ReferenceManager once so subsequent forks reuse the PEAssemblySymbol graph.
-                _ = seedIgnore.GetDiagnostics();
-                _ = seedStrict.GetDiagnostics();
+                seedIgnore.GetDiagnostics();
+                seedStrict.GetDiagnostics();
 
                 builtSlot = new SeedSlot(
                     key,
@@ -413,7 +413,11 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             slot.ActiveBorrows--; // Drop table residency borrow
             if (slot.ActiveBorrows <= 0)
             {
-                toRelease ??= new List<SeedSlot>();
+                if (toRelease == null)
+                {
+                    toRelease = new List<SeedSlot>();
+                }
+
                 toRelease.Add(slot);
             }
         }

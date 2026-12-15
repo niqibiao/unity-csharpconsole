@@ -239,11 +239,7 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                 }
 
                 TouchSessionLocked(sessionId);
-                if (!buildChanged && _runtimeCompileSets.TryGetValue(sessionId, out var current) && current == path)
-                {
-                    // Existing compile set unchanged; still flush any LRU evictions triggered above.
-                }
-                else
+                if (buildChanged || !_runtimeCompileSets.TryGetValue(sessionId, out var current) || current != path)
                 {
                     _runtimeCompileSets[sessionId] = path;
                     List<(string uuid, string path)> staleKeys = null;
@@ -252,7 +248,11 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                         if (string.Equals(kvp.Key.uuid, sessionId, StringComparison.Ordinal)
                             && (buildChanged || !string.Equals(kvp.Key.path, path, StringComparison.Ordinal)))
                         {
-                            staleKeys ??= new List<(string uuid, string path)>();
+                            if (staleKeys == null)
+                            {
+                                staleKeys = new List<(string uuid, string path)>();
+                            }
+
                             staleKeys.Add(kvp.Key);
                         }
                     }
@@ -331,10 +331,7 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                 {
                     _executors.Remove((normalizedId, ""));
                     removed = true;
-                    if (executor is IDisposable disposable)
-                    {
-                        toDispose = new List<IDisposable> { disposable };
-                    }
+                    AddDisposable(ref toDispose, executor as IDisposable);
 
                     PruneAccessTimeIfEmptyLocked(normalizedId);
                 }
@@ -445,7 +442,11 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                 {
                     if (string.Equals(key.uuid, normalizedId, StringComparison.Ordinal))
                     {
-                        keysToRemove ??= new List<(string uuid, string path)>();
+                        if (keysToRemove == null)
+                        {
+                            keysToRemove = new List<(string uuid, string path)>();
+                        }
+
                         keysToRemove.Add(key);
                     }
                 }
@@ -472,11 +473,7 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             {
                 foreach (var executor in _executors.Values)
                 {
-                    if (executor is IDisposable disposableExecutor)
-                    {
-                        toDispose ??= new List<IDisposable>();
-                        toDispose.Add(disposableExecutor);
-                    }
+                    AddDisposable(ref toDispose, executor as IDisposable);
                 }
 
                 foreach (var slot in _compilers.Values)
@@ -520,7 +517,11 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
                         continue;
                     }
 
-                    expiredSessions ??= new List<string>();
+                    if (expiredSessions == null)
+                    {
+                        expiredSessions = new List<string>();
+                    }
+
                     expiredSessions.Add(kvp.Key);
                 }
 
@@ -572,10 +573,9 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             lock (_syncRoot)
             {
                 slot.ActiveBorrows--;
-                if (slot.Retired && slot.ActiveBorrows <= 0 && slot.Compiler is IDisposable retiredDisposable)
+                if (slot.Retired && slot.ActiveBorrows <= 0)
                 {
-                    toDispose ??= new List<IDisposable>();
-                    toDispose.Add(retiredDisposable);
+                    AddDisposable(ref toDispose, slot.Compiler as IDisposable);
                 }
 
                 if (slot.ActiveBorrows == 0 && _lastAccessTimes.Count > EffectiveMaxSessions)
@@ -731,11 +731,7 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             {
                 _executors.Remove((normalizedSessionId, ""));
                 removedAny = true;
-                if (executor is IDisposable disposableExecutor)
-                {
-                    toDispose ??= new List<IDisposable>();
-                    toDispose.Add(disposableExecutor);
-                }
+                AddDisposable(ref toDispose, executor as IDisposable);
             }
 
             List<(string uuid, string path)> compilerKeys = null;
@@ -743,7 +739,11 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             {
                 if (string.Equals(key.uuid, normalizedSessionId, StringComparison.Ordinal))
                 {
-                    compilerKeys ??= new List<(string uuid, string path)>();
+                    if (compilerKeys == null)
+                    {
+                        compilerKeys = new List<(string uuid, string path)>();
+                    }
+
                     compilerKeys.Add(key);
                 }
             }
@@ -797,11 +797,25 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             }
 
             slot.Retired = true;
-            if (slot.ActiveBorrows <= 0 && slot.Compiler is IDisposable disposable)
+            if (slot.ActiveBorrows <= 0)
             {
-                toDispose ??= new List<IDisposable>();
-                toDispose.Add(disposable);
+                AddDisposable(ref toDispose, slot.Compiler as IDisposable);
             }
+        }
+
+        private static void AddDisposable(ref List<IDisposable> toDispose, IDisposable disposable)
+        {
+            if (disposable == null)
+            {
+                return;
+            }
+
+            if (toDispose == null)
+            {
+                toDispose = new List<IDisposable>();
+            }
+
+            toDispose.Add(disposable);
         }
 
         private void TouchSessionLocked(string normalizedSessionId)

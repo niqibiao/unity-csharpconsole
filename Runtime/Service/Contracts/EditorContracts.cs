@@ -10,7 +10,7 @@ namespace Zh1Zh1.CSharpConsole.Service
         public string defaultUsing = "";
         public string uuid = "";
         public bool reset;
-        public bool ephemeral = false;
+        public bool ephemeral;
     }
 
     [Serializable]
@@ -24,7 +24,7 @@ namespace Zh1Zh1.CSharpConsole.Service
         public string targetPort = "";
         public string runtimeDllPath = "";
         public bool reset;
-        public bool ephemeral = false;
+        public bool ephemeral;
     }
 
     [Serializable]

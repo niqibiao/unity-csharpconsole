@@ -18,8 +18,8 @@ System.Action<string> register = path => storeType.GetMethod("Register", nonPubl
 System.Action skip = () => storeType.GetMethod("Skip", nonPublicStatic).Invoke(null, new object[] { build });
 System.Func<string, Zh1Zh1.CSharpConsole.Interface.IREPLCompiler> factory = path => new Zh1Zh1.CSharpConsole.Editor.Compiler.RuntimeREPLCompiler(path);
 System.Func<string, string, object> compiler = (id, path) => {
-    using var lease = (System.IDisposable)registryType.GetMethod("BorrowRuntimeREPLCompiler").Invoke(registry, new object[] { id, path, factory });
-    return lease.GetType().GetProperty("Compiler").GetValue(lease);
+    using (var lease = (System.IDisposable)registryType.GetMethod("BorrowRuntimeREPLCompiler").Invoke(registry, new object[] { id, path, factory }))
+        return lease.GetType().GetProperty("Compiler").GetValue(lease);
 };
 System.Action<string> requireDecision = id => {
     var refused = false;

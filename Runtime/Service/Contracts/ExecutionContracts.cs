@@ -7,7 +7,7 @@ namespace Zh1Zh1.CSharpConsole.Service
     {
         public string uuid = "";
         public bool reset;
-        public bool ephemeral = false;
+        public bool ephemeral;
         public string dllBase64 = "";
         public string className = "";
     }

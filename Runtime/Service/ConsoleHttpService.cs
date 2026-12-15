@@ -62,9 +62,9 @@ namespace Zh1Zh1.CSharpConsole.Service
                 s_EnvelopeFactory,
                 BuildHealthResponseSnapshot,
                 WriteEnvelopeResponseAsync,
-                s_ReplServiceRegistry.FindRuntimeCompileSet,
                 sessionId => s_ReplServiceRegistry.BorrowEditorREPLCompiler(sessionId, s_EditorREPLCompilerGenerator),
-                (sessionId, runtimeDllPath) => s_ReplServiceRegistry.BorrowRuntimeREPLCompiler(sessionId, runtimeDllPath, s_RuntimeREPLCompilerGenerator));
+                (sessionId, runtimeDllPath) => s_ReplServiceRegistry.BorrowRuntimeREPLCompiler(sessionId, runtimeDllPath, s_RuntimeREPLCompilerGenerator),
+                s_ReplServiceRegistry.FindRuntimeCompileSet);
             s_HealthEndpointHandler ??= new HealthEndpointHandler(s_Dependencies);
             s_CommandEndpointHandler ??= new CommandEndpointHandler(s_Dependencies);
             s_BatchEndpointHandler ??= new BatchEndpointHandler(s_Dependencies);
@@ -433,13 +433,13 @@ namespace Zh1Zh1.CSharpConsole.Service
             return s_ReplServiceRegistry.ResetSessionState(sessionId);
         }
 
-        internal static void ClearSessionState()
+        private static void ClearSessionState()
         {
             s_ReplServiceRegistry.ClearAll();
             s_OnClearSessionCaches?.Invoke();
         }
 
-        private static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileEditorStatelessInternal(string code, string defines, string defaultUsing)
+        private static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileEditorStateless(string code, string defines, string defaultUsing)
         {
             if (s_StatelessEditorCompiler != null)
             {
@@ -459,7 +459,7 @@ namespace Zh1Zh1.CSharpConsole.Service
             }
         }
 
-        private static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileRuntimeStatelessInternal(string runtimeDllPath, string code, string defines, string defaultUsing)
+        private static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileRuntimeStateless(string runtimeDllPath, string code, string defines, string defaultUsing)
         {
             if (s_StatelessRuntimeCompiler != null)
             {
@@ -527,7 +527,7 @@ namespace Zh1Zh1.CSharpConsole.Service
                     if (isEphemeral)
                     {
                         var (ephemeralBytes, ephemeralClass, ephemeralError, ephemeralNotice) =
-                            CompileEditorStatelessInternal(code, defines, defaultUsing);
+                            CompileEditorStateless(code, defines, defaultUsing);
                         if (!string.IsNullOrEmpty(ephemeralError))
                         {
                             return $"Compile failed:\n{ephemeralError}";
@@ -580,7 +580,7 @@ namespace Zh1Zh1.CSharpConsole.Service
             {
                 await CompileStatelessAndRespond(
                     context,
-                    () => CompileEditorStatelessInternal(req.content, req.defines, req.defaultUsing),
+                    () => CompileEditorStateless(req.content, req.defines, req.defaultUsing),
                     "EditorCompile");
                 return;
             }
@@ -597,7 +597,7 @@ namespace Zh1Zh1.CSharpConsole.Service
             {
                 await CompileStatelessAndRespond(
                     context,
-                    () => CompileRuntimeStatelessInternal(req.runtimeDllPath, req.content, req.defines, req.defaultUsing),
+                    () => CompileRuntimeStateless(req.runtimeDllPath, req.content, req.defines, req.defaultUsing),
                     "RuntimeCompile");
                 return;
             }
@@ -1511,7 +1511,7 @@ namespace Zh1Zh1.CSharpConsole.Service
                     if (isEphemeral)
                     {
                         (compileBytes, compileScriptClsName, errorMsg, compilerNotice) =
-                            CompileRuntimeStatelessInternal(compileSetPath, code, defines, defaultUsing);
+                            CompileRuntimeStateless(compileSetPath, code, defines, defaultUsing);
                     }
                     else
                     {
@@ -1911,16 +1911,9 @@ namespace Zh1Zh1.CSharpConsole.Service
                         result = await MainThreadRequestRunner.RunOnMainThreadAsync(async () =>
                         {
                             var dllBytes = Convert.FromBase64String(dllBase64);
-                            object execResult;
-                            if (isEphemeral)
-                            {
-                                execResult = await Executor.REPLExecutor.ExecuteEphemeralAsync(dllBytes, className);
-                            }
-                            else
-                            {
-                                var executor = s_ReplServiceRegistry.FetchExecutor(uuid, s_RuntimeREPLExecutorGenerator);
-                                execResult = await executor.ExecuteAsync(dllBytes, className);
-                            }
+                            var execResult = isEphemeral
+                                ? await Executor.REPLExecutor.ExecuteEphemeralAsync(dllBytes, className)
+                                : await s_ReplServiceRegistry.FetchExecutor(uuid, s_RuntimeREPLExecutorGenerator).ExecuteAsync(dllBytes, className);
                             return execResult?.ToString() ?? "";
                         });
                     }

@@ -6,7 +6,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 {
     public class EditorREPLCompiler : BaseREPLCompiler
     {
-        private static string s_CachedDefaultDefines = string.Empty;
+        private static string s_CachedDefaultDefines = "";
 
         public EditorREPLCompiler(string defaultDefines = null)
             : base("EditorScript_", defaultDefines ?? Volatile.Read(ref s_CachedDefaultDefines) ?? "", cacheReferences: true)
@@ -19,7 +19,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             string defaultUsing = null,
             string fallbackDefaultDefines = null)
         {
-            var effectiveDefaultDefines = fallbackDefaultDefines ?? Volatile.Read(ref s_CachedDefaultDefines) ?? string.Empty;
+            var effectiveDefaultDefines = fallbackDefaultDefines ?? Volatile.Read(ref s_CachedDefaultDefines) ?? "";
             return CompileStatelessCore(
                 code,
                 defines,
