@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using Microsoft.CodeAnalysis;
 
@@ -25,6 +27,8 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         private static readonly Dictionary<string, Entry> s_EntriesByPath =
             new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
         private static readonly long s_DefaultStatThrottleTicks = Stopwatch.Frequency; // 1.0 second
+        private static readonly MethodInfo s_CreateMetadataFromStreamWithOptions = FindCreateFromStreamWithOptionsMethod(out s_PrefetchMetadataOption);
+        private static readonly object s_PrefetchMetadataOption;
 
         private static int s_MaxCachedAssemblies = DEFAULT_MAX_CACHED_ASSEMBLIES;
         private static long s_StatThrottleTicks = s_DefaultStatThrottleTicks;
@@ -232,6 +236,17 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                     ReleaseEntry(entry);
                 }
             }
+
+            internal Lease Retain()
+            {
+                var entry = Volatile.Read(ref m_Entry);
+                if (entry == null || Volatile.Read(ref m_Disposed) != 0)
+                {
+                    throw new ObjectDisposedException(nameof(Lease));
+                }
+
+                return RetainEntry(entry);
+            }
         }
 
         public static string NormalizePath(string rawPath)
@@ -307,8 +322,9 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             DisposeAllOutsideLock(toDispose);
             toDispose = null;
 
-            // Load PE image outside s_Lock so disk I/O never blocks other sessions.
-            var metadata = AssemblyMetadata.CreateFromFile(fullPath);
+            // Load PE metadata eagerly outside s_Lock and close the file handle immediately so
+            // hot-rebuilt DLLs on Windows never hit sharing violations while cached.
+            var metadata = LoadAssemblyMetadataWithoutFileLock(fullPath);
             Interlocked.Increment(ref s_ActiveMetadataCount);
             PortableExecutableReference reference;
             try
@@ -395,6 +411,98 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             }
 
             DisposeAllOutsideLock(toDispose);
+        }
+
+        private static MethodInfo FindCreateFromStreamWithOptionsMethod(out object prefetchMetadataOption)
+        {
+            prefetchMetadataOption = null;
+            try
+            {
+                foreach (var method in typeof(AssemblyMetadata).GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (!string.Equals(method.Name, nameof(AssemblyMetadata.CreateFromStream), StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    var parameters = method.GetParameters();
+                    if (parameters.Length == 2
+                        && parameters[0].ParameterType == typeof(Stream)
+                        && parameters[1].ParameterType.IsEnum
+                        && string.Equals(parameters[1].ParameterType.Name, "PEStreamOptions", StringComparison.Ordinal))
+                    {
+                        prefetchMetadataOption = Enum.Parse(parameters[1].ParameterType, "PrefetchMetadata");
+                        return method;
+                    }
+                }
+            }
+            catch
+            {
+                prefetchMetadataOption = null;
+            }
+
+            return null;
+        }
+
+        private static AssemblyMetadata LoadAssemblyMetadataWithoutFileLock(string fullPath)
+        {
+            if (s_CreateMetadataFromStreamWithOptions != null && s_PrefetchMetadataOption != null)
+            {
+                using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                try
+                {
+                    return (AssemblyMetadata)s_CreateMetadataFromStreamWithOptions.Invoke(null, new object[] { fs, s_PrefetchMetadataOption });
+                }
+                catch (TargetInvocationException ex) when (ex.InnerException != null)
+                {
+                    ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+                }
+            }
+
+            byte[] peBytes;
+            using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            {
+                if (fs.Length > int.MaxValue)
+                {
+                    throw new IOException($"Assembly file exceeds maximum buffered length: '{fullPath}'");
+                }
+
+                peBytes = new byte[fs.Length];
+                var offset = 0;
+                while (offset < peBytes.Length)
+                {
+                    var read = fs.Read(peBytes, offset, peBytes.Length - offset);
+                    if (read <= 0)
+                    {
+                        break;
+                    }
+
+                    offset += read;
+                }
+
+                if (offset != peBytes.Length)
+                {
+                    Array.Resize(ref peBytes, offset);
+                }
+            }
+
+            var ms = new MemoryStream(peBytes, 0, peBytes.Length, writable: false, publiclyVisible: true);
+            return AssemblyMetadata.CreateFromStream(ms, leaveOpen: false);
+        }
+
+        private static Lease RetainEntry(Entry entry)
+        {
+            lock (s_Lock)
+            {
+                if (entry.RefCount <= 0)
+                {
+                    throw new ObjectDisposedException(nameof(Lease));
+                }
+
+                entry.RefCount++;
+                entry.LastUsedTicks = Stopwatch.GetTimestamp();
+                return new Lease(entry);
+            }
         }
 
         private static void ReleaseEntry(Entry entry)

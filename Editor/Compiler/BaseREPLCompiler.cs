@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security.Permissions;
 using System.Text;
 using System.Threading;
@@ -73,7 +74,8 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         private long m_CachedReferencesEpoch;
         private bool m_IncludeCompilerPluginReferences;
         private bool m_CachedIncludesCompilerPlugins;
-        private readonly List<SharedMetadataReferenceCache.Lease> m_AcquiredLeases = new List<SharedMetadataReferenceCache.Lease>();
+        private readonly Dictionary<PortableExecutableReference, SharedMetadataReferenceCache.Lease> m_AcquiredLeases =
+            new Dictionary<PortableExecutableReference, SharedMetadataReferenceCache.Lease>(ReferenceIdentityComparer.Instance);
         private string m_PendingNotice;
         private bool m_HasReportedAccessibilityFallback;
         private bool m_Disposed;
@@ -187,6 +189,11 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                         {
                             splitSubmissionHint = BuildSplitSubmissionHint(result.Diagnostics, strictResult.Diagnostics);
                         }
+                    }
+
+                    if (result.Success && reuseStatelessSeed && seedScope != null)
+                    {
+                        PinSeedLeasesLocked(seedScope.Slot.ReferenceLeases);
                     }
                 }
 
@@ -351,7 +358,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 m_CachedUsingLines.Clear();
                 if (m_AcquiredLeases.Count > 0)
                 {
-                    leasesToRelease = m_AcquiredLeases.ToArray();
+                    leasesToRelease = m_AcquiredLeases.Values.ToArray();
                     m_AcquiredLeases.Clear();
                 }
             }
@@ -674,13 +681,31 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             }
 
             SharedMetadataReferenceCache.Lease[] oldLeases = null;
-            if (m_AcquiredLeases.Count > 0)
+            if (Volatile.Read(ref m_PreviousCompilation) == null && m_AcquiredLeases.Count > 0)
             {
-                oldLeases = m_AcquiredLeases.ToArray();
+                oldLeases = m_AcquiredLeases.Values.ToArray();
                 m_AcquiredLeases.Clear();
             }
 
-            m_AcquiredLeases.AddRange(newLeases);
+            for (var i = 0; i < newLeases.Length; i++)
+            {
+                var lease = newLeases[i];
+                if (lease == null)
+                {
+                    continue;
+                }
+
+                var reference = lease.Reference;
+                if (m_AcquiredLeases.ContainsKey(reference))
+                {
+                    lease.Dispose();
+                }
+                else
+                {
+                    m_AcquiredLeases.Add(reference, lease);
+                }
+            }
+
             ReleaseLeases(oldLeases);
 
             m_CachedReferencesEpoch = SharedMetadataReferenceCache.CurrentEpoch;
@@ -691,6 +716,44 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             }
 
             return refs;
+        }
+
+        private void PinSeedLeasesLocked(SharedMetadataReferenceCache.Lease[] seedLeases)
+        {
+            if (seedLeases == null)
+            {
+                return;
+            }
+
+            for (var i = 0; i < seedLeases.Length; i++)
+            {
+                var seedLease = seedLeases[i];
+                if (seedLease == null)
+                {
+                    continue;
+                }
+
+                var reference = seedLease.Reference;
+                if (!m_AcquiredLeases.ContainsKey(reference))
+                {
+                    m_AcquiredLeases.Add(reference, seedLease.Retain());
+                }
+            }
+        }
+
+        private sealed class ReferenceIdentityComparer : IEqualityComparer<PortableExecutableReference>
+        {
+            public static readonly ReferenceIdentityComparer Instance = new ReferenceIdentityComparer();
+
+            public bool Equals(PortableExecutableReference x, PortableExecutableReference y)
+            {
+                return ReferenceEquals(x, y);
+            }
+
+            public int GetHashCode(PortableExecutableReference obj)
+            {
+                return RuntimeHelpers.GetHashCode(obj);
+            }
         }
 
         internal static (SharedMetadataReferenceCache.Lease[] leases, string[] customDllPaths, SharedMetadataReferenceCache.FileStamp[] customStamps) AcquireReferenceSet(

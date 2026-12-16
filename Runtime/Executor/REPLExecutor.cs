@@ -18,6 +18,7 @@ namespace Zh1Zh1.CSharpConsole.Executor
         private readonly object m_SyncLock = new object();
         private object[] m_SubmissionArray = new object[INITIAL_SUBMISSION_CAPACITY];
         private int m_FallbackSubmissionId;
+        private int m_ActiveExecutions;
         private bool m_Disposed;
 
         internal int CurrentSubmissionCapacity
@@ -44,9 +45,10 @@ namespace Zh1Zh1.CSharpConsole.Executor
                 submissionStates = (assemblyBytes != null && assemblyBytes.Length > 0 && !string.IsNullOrEmpty(scriptClassName))
                     ? EnsureSubmissionCapacityLocked(scriptClassName)
                     : m_SubmissionArray;
+                m_ActiveExecutions++;
             }
 
-            return ExecuteCoreAsync(assemblyBytes, scriptClassName, submissionStates);
+            return ExecuteAndTrackAsync(assemblyBytes, scriptClassName, submissionStates);
         }
 
         public void Dispose()
@@ -59,10 +61,30 @@ namespace Zh1Zh1.CSharpConsole.Executor
                 }
 
                 m_Disposed = true;
-                if (m_SubmissionArray != null)
+                if (m_ActiveExecutions == 0 && m_SubmissionArray != null)
                 {
                     Array.Clear(m_SubmissionArray, 0, m_SubmissionArray.Length);
                     m_SubmissionArray = null;
+                }
+            }
+        }
+
+        private async Task<object> ExecuteAndTrackAsync(byte[] assemblyBytes, string scriptClassName, object[] submissionStates)
+        {
+            try
+            {
+                return await ExecuteCoreAsync(assemblyBytes, scriptClassName, submissionStates);
+            }
+            finally
+            {
+                lock (m_SyncLock)
+                {
+                    m_ActiveExecutions--;
+                    if (m_Disposed && m_ActiveExecutions == 0 && m_SubmissionArray != null)
+                    {
+                        Array.Clear(m_SubmissionArray, 0, m_SubmissionArray.Length);
+                        m_SubmissionArray = null;
+                    }
                 }
             }
         }

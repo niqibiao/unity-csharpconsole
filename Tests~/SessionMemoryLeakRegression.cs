@@ -277,6 +277,43 @@ try {
     }
     clearAllMethod.Invoke(isolatedRegistry, null);
 
+    var chainSurvivalCompiler = new Zh1Zh1.CSharpConsole.Editor.Compiler.EditorREPLCompiler();
+    var chainSub0 = chainSurvivalCompiler.Compile("int keepAcrossClear = 77; keepAcrossClear");
+    if (chainSub0.assemblyBytes == null) throw new System.Exception("Chain survival Sub#0 failed: " + chainSub0.errorMsg);
+    clearSeedCache();
+    clearMetaCache();
+    var disposedBeforeChainSub1 = getDisposedMetadataCount();
+    var chainSub1 = chainSurvivalCompiler.Compile("keepAcrossClear + 3");
+    if (chainSub1.assemblyBytes == null) throw new System.Exception("Chain survival Sub#1 failed after cache clear: " + chainSub1.errorMsg);
+    if (getDisposedMetadataCount() != disposedBeforeChainSub1)
+        throw new System.Exception("Stateful compiler prematurely disposed prior AssemblyMetadata on Submission#1");
+    using (var survivalExec = new Zh1Zh1.CSharpConsole.Executor.REPLExecutor()) {
+        var sv0 = survivalExec.ExecuteAsync(chainSub0.assemblyBytes, chainSub0.scriptClass).GetAwaiter().GetResult();
+        var sv1 = survivalExec.ExecuteAsync(chainSub1.assemblyBytes, chainSub1.scriptClass).GetAwaiter().GetResult();
+        if ((sv0 == null ? "" : sv0.ToString()) != "77" || (sv1 == null ? "" : sv1.ToString()) != "80")
+            throw new System.Exception("Chain survival execution mismatch: " + sv0 + "/" + sv1);
+    }
+    chainSurvivalCompiler.Dispose();
+    if (getDisposedMetadataCount() <= disposedBeforeChainSub1)
+        throw new System.Exception("Chain survival compiler did not release held metadata on Dispose()");
+
+    var inflightExec = new Zh1Zh1.CSharpConsole.Executor.REPLExecutor();
+    var asyncCompiled = Zh1Zh1.CSharpConsole.Editor.Compiler.EditorREPLCompiler.CompileStateless("await System.Threading.Tasks.Task.Delay(40); return 99;");
+    if (asyncCompiled.assemblyBytes == null) throw new System.Exception("In-flight async compile failed: " + asyncCompiled.errorMsg);
+    var inflightExecVal = System.Threading.Tasks.Task.Run(() => {
+        var inflightExecTask = inflightExec.ExecuteAsync(asyncCompiled.assemblyBytes, asyncCompiled.scriptClass);
+        inflightExec.Dispose();
+        var threwWhileDisposed = false;
+        try { inflightExec.ExecuteAsync(asyncCompiled.assemblyBytes, asyncCompiled.scriptClass).GetAwaiter().GetResult(); }
+        catch (System.ObjectDisposedException) { threwWhileDisposed = true; }
+        if (!threwWhileDisposed) throw new System.Exception("Disposed REPLExecutor accepted new work during deferred dispose");
+        return inflightExecTask.GetAwaiter().GetResult();
+    }).GetAwaiter().GetResult();
+    if ((inflightExecVal == null ? "" : inflightExecVal.ToString()) != "99")
+        throw new System.Exception("Deferred REPLExecutor.Dispose() corrupted in-flight async execution: " + inflightExecVal);
+    if (execArrayField.GetValue(inflightExec) != null || (int)execCapacityProp.GetValue(inflightExec) != 0)
+        throw new System.Exception("Deferred REPLExecutor.Dispose() did not clean submission array after in-flight completion");
+
     clearSeedCache();
     clearMetaCache();
     if (getCachedSeedCount() != 0 || getCachedEntryCount() != 0 || getActiveMetadataCount() != baselinePinnedMetadataCount)

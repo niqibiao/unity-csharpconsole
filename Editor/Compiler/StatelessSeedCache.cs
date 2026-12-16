@@ -229,7 +229,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                     s_EmptyScriptTree,
                     metadataRefs,
                     ignoreOptions,
-                    previousSubmission: null,
+                    previousScriptCompilation: null,
                     returnType: typeof(object));
 
                 var seedStrict = CSharpCompilation.CreateScriptCompilation(
@@ -237,7 +237,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                     s_EmptyScriptTree,
                     metadataRefs,
                     strictOptions,
-                    previousSubmission: null,
+                    previousScriptCompilation: null,
                     returnType: typeof(object));
 
                 // Pre-bind ReferenceManager once so subsequent forks reuse the PEAssemblySymbol graph.

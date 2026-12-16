@@ -1531,7 +1531,9 @@ namespace Zh1Zh1.CSharpConsole.Service
                     }
                     else
                     {
-                        var executeResult = await ForwardDllToPlayer(targetIP, targetPort, uuid, compileBytes, compileScriptClsName, isEphemeral);
+                        var executeResult = isEphemeral
+                            ? await ForwardEphemeralDllToPlayer(targetIP, targetPort, uuid, compileBytes, compileScriptClsName)
+                            : await ForwardDllToPlayer(targetIP, targetPort, uuid, compileBytes, compileScriptClsName);
                         result = CombineCompilerNotice(compilerNotice, executeResult);
                     }
                 }
@@ -1780,7 +1782,17 @@ namespace Zh1Zh1.CSharpConsole.Service
             }
         }
 
-        private static async Task<string> ForwardDllToPlayer(string ip, string port, string uuid, byte[] dllBytes, string className, bool ephemeral = false)
+        private static Task<string> ForwardDllToPlayer(string ip, string port, string uuid, byte[] dllBytes, string className)
+        {
+            return PostDllToPlayer(ip, port, uuid, dllBytes, className, ephemeral: false);
+        }
+
+        private static Task<string> ForwardEphemeralDllToPlayer(string ip, string port, string uuid, byte[] dllBytes, string className)
+        {
+            return PostDllToPlayer(ip, port, uuid, dllBytes, className, ephemeral: true);
+        }
+
+        private static async Task<string> PostDllToPlayer(string ip, string port, string uuid, byte[] dllBytes, string className, bool ephemeral)
         {
             var request = new ExecuteREPLRequest
             {
