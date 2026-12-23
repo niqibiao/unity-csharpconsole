@@ -1,6 +1,5 @@
 // Run as an Editor REPL submission after a successful Player build exports its set.
-var report = UnityEditor.Build.Reporting.BuildReport.GetLatestReport();
-var zip = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(report.summary.outputPath), "CSharpConsoleCompileSet.zip");
+var zip = System.IO.Path.GetFullPath("Library/CSharpConsoleCompileSet.zip");
 var root = System.IO.Path.GetFullPath("Temp/CSharpConsole/AgentScratch/references-" + System.Guid.NewGuid().ToString("N"));
 System.IO.Directory.CreateDirectory(root);
 var aligned = System.IO.Path.Combine(root, "aligned");

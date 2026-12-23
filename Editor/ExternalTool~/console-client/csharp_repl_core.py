@@ -84,7 +84,7 @@ using UnityEngine;
     // Comments, types, numbers, strings, null and interpolation
     private readonly List<int> scores = new() { 7, 21, 42 };
     public bool IsReady { get; private set; } = true;
-    public void Run(string player = "Codex") =>
+    public void Run(string player = "Player") =>
         Debug.Log($"Player:{player} {scores[^1]} {(string)null ?? "none"}");
 }"""
 THEME_PREVIEW_CODE_LINES = THEME_PREVIEW_CODE.count("\n") + 1

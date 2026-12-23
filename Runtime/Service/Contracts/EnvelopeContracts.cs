@@ -19,4 +19,11 @@ namespace Zh1Zh1.CSharpConsole.Service
         public string text = "";
     }
 
+    [Serializable]
+    internal class ExecuteErrorResponseData
+    {
+        public string text = "";
+        public string errorCode = "";
+    }
+
 }

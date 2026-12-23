@@ -24,15 +24,20 @@ namespace Zh1Zh1.CSharpConsole.Service.Endpoints
             try
             {
                 var req = JsonUtility.FromJson<CompletionRequest>(message);
+                if (await ConsoleHttpService.RejectVersionMismatch(context, req?.packageVersion, req?.uuid))
+                {
+                    return;
+                }
 
                 // A runtime session that names no set is compiled against the one the editor
                 // resolved for it, so its completions are too.
                 var runtimeDllPath = !string.IsNullOrEmpty(req.runtimeDllPath)
                     ? req.runtimeDllPath
                     : _dependencies.FindRuntimeCompileSet(req.uuid);
-                IREPLCompiler compiler = runtimeDllPath != null
-                    ? _dependencies.FetchRuntimeReplCompiler(req.uuid, runtimeDllPath)
-                    : _dependencies.FetchEditorReplCompiler(req.uuid);
+                using var compilerLease = runtimeDllPath != null
+                    ? _dependencies.BorrowRuntimeReplCompiler(req.uuid, runtimeDllPath)
+                    : _dependencies.BorrowEditorReplCompiler(req.uuid);
+                IREPLCompiler compiler = compilerLease?.Compiler;
 
                 if (compiler is IREPLCompletionProvider completionProvider)
                 {
@@ -79,6 +84,5 @@ namespace Zh1Zh1.CSharpConsole.Service.Endpoints
                 JsonUtility.ToJson(responseData));
             await _dependencies.WriteEnvelopeResponseAsync(context, envelope, "Completion");
         }
-
     }
 }

@@ -56,8 +56,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.EditorTools
                 pyArgs += " --editor";
             }
 
-            // 优先用 wt.exe 让 Windows Terminal 托管 REPL（规避 prompt_toolkit 在部分 ConPTY 下的
-            // NoConsoleScreenBufferError 闪退）；wt 不存在时回退直连 python。
+            // Prefer wt.exe so Windows Terminal hosts the REPL (avoiding prompt_toolkit NoConsoleScreenBufferError crashes under some ConPTY setups); fall back to Python directly if wt is unavailable.
             var wt = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps", "wt.exe");
             if (File.Exists(wt))
             {
@@ -65,7 +64,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.EditorTools
                 {
                     FileName = wt,
                     Arguments = $"--title {Q("C# Console")} -d {Q(s_ToolDir)} -- {Q(python)} {pyArgs}",
-                    // UseShellExecute=true 让 ShellExecute 解析 wt 的 app-execution alias。
+                    // UseShellExecute=true lets ShellExecute resolve wt's app-execution alias.
                     UseShellExecute = true
                 });
             }
@@ -97,8 +96,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.EditorTools
             return null;
         }
 
-        // 跨 进程PATH + user PATH(注册表) + system PATH(注册表) 收集候选 python 可执行文件的绝对路径，
-        // 返回绝对路径以兼容 user PATH，并避免 wt.exe 在自身（可能陈旧的）环境里解析裸名失败。
+        // Collect candidate Python executables across process PATH, user PATH, and machine PATH. Return absolute paths so user PATH works and wt.exe does not fail resolving bare names in a stale environment.
         private static IEnumerable<string> EnumeratePythonCandidates()
         {
             var names = new[] { "python3.exe", "python.exe" };
@@ -146,7 +144,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.EditorTools
                 foreach (var dir in src.Split(Path.PathSeparator))
                 {
                     var d = dir.Trim().Trim('"');
-                    // 跳过微软商店的 python 占位 alias（0 字节 reparse point，直接启动会弹商店或报找不到文件）
+                    // Skip Microsoft Store Python placeholder aliases (0-byte reparse points that open the Store or fail to launch).
                     if (d.Length == 0 || d.EndsWith("WindowsApps", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;

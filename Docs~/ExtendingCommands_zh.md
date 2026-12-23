@@ -279,8 +279,7 @@ internal static class MyCommandDiscovery
 #endif
 ```
 
-Player 回调要放在 Unity 启动扫描可见的 asmdef 中。Unity 2022 的这一步可能跳过受
-`DEVELOPMENT_BUILD` 约束的 asmdef，因此示例在源码中用 `#if`，而不限制 asmdef。
+Player 回调要放在 Unity 启动扫描可见的 asmdef 中。在 Unity `2022.3.x`、`2023.x` 与 `6000.0.0f1`–`6000.0.30f1` 上，受 `DEVELOPMENT_BUILD` 约束的 asmdef 会被该扫描跳过（公开单 [UUM-85476](https://issuetracker.unity3d.com/product/unity/issues/guid/UUM-85476)；官方通过 `UUM-84208` 在 [6000.0.31f1](https://unity.com/releases/editor/whats-new/6000.0.31f1) 与 [6000.1.0f1](https://unity.com/releases/editor/whats-new/6000.1.0f1) 修复，未回移至 `2022.3.x`），因此示例在源码中用 `#if`，而不限制 asmdef。
 
 `handlerTypes` 非空时只注册列表中的自定义命令，内置命令照常可用。要扫描程序集，
 则将列表留空，通过 `assemblyNamePrefixes`、`scanReferencingAssembliesOnly`、
@@ -300,6 +299,7 @@ Player 回调要放在 Unity 启动扫描可见的 asmdef 中。Unity 2022 的�
 
 ```json
 {
+  "packageVersion": "2.6.0",
   "commands": [
     { "commandNamespace": "gameobject", "action": "create", "argsJson": "{\"name\":\"Player\"}" },
     { "commandNamespace": "component", "action": "add", "argsJson": "{\"path\":\"Player\",\"typeName\":\"Rigidbody\"}" }

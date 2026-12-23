@@ -1,3 +1,4 @@
+import json
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -46,13 +47,43 @@ class TransportHttpTests(unittest.TestCase):
         self.assertEqual(result, "ok")
         urlopen_mock.assert_called_once()
 
+    @staticmethod
+    def health(version):
+        data = {"ok": True, "packageVersion": version}
+        return _FakeResponse(json.dumps({"ok": True, "dataJson": json.dumps(data)}).encode())
+
     @patch("urllib.request.urlopen")
-    def test_post_json_to_execute_calls_execute_endpoint(self, urlopen_mock):
-        urlopen_mock.return_value = _FakeResponse(b"ok")
-        post_json_to_execute("http://127.0.0.1:14500/CSharpConsole", {"x": 1}, 2)
-        request = urlopen_mock.call_args[0][0]
-        self.assertTrue(request.full_url.endswith("/execute"))
-        self.assertEqual(request.get_method(), "POST")
+    def test_repl_version_gate(self, urlopen_mock):
+        for route in ("command", "batch", "refresh", "editor", "compile", "editor-compile", "runtime-compile", "completion", "execute"):
+            for version in ("2.5.0", "3.6.0", "unknown", "2.6", None, "2.6.0", "2.6.9"):
+                with self.subTest(route=route, version=version):
+                    urlopen_mock.reset_mock()
+                    urlopen_mock.side_effect = [self.health(version), _FakeResponse(b"ok")]
+                    base = "http://127.0.0.1:14500/CSharpConsole"
+                    payload = {"packageVersion": "2.6.0"}
+                    def send():
+                        if route == "execute":
+                            return post_json_to_execute(base, payload, 2)
+                        return post_json(base, route, payload, 2)
+                    if version in ("2.6.0", "2.6.9"):
+                        self.assertEqual(send(), "ok")
+                        self.assertEqual(urlopen_mock.call_count, 2)
+                        request = urlopen_mock.call_args[0][0]
+                        self.assertEqual(request.full_url, base + "/" + route)
+                        self.assertEqual(json.loads(request.data), payload)
+                    else:
+                        with self.assertRaisesRegex(TransportError, "Upgrade"):
+                            send()
+                        urlopen_mock.assert_called_once()
+                    self.assertEqual(urlopen_mock.call_args_list[0][0][0].full_url, base + "/health/probe")
+
+    @patch("urllib.request.urlopen")
+    def test_legacy_service_does_not_receive_execution_or_an_unversioned_health_probe(self, urlopen_mock):
+        urlopen_mock.side_effect = urllib.error.HTTPError("http://x/health/probe", 404, "Not Found", {}, None)
+        with self.assertRaisesRegex(TransportError, "Upgrade"):
+            post_json_to_execute("http://x", {"reset": True}, 2)
+        urlopen_mock.assert_called_once()
+        self.assertEqual(urlopen_mock.call_args[0][0].full_url, "http://x/health/probe")
 
     @patch("urllib.request.urlopen")
     def test_post_binary_uses_octet_stream(self, urlopen_mock):

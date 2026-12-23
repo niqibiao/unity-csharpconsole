@@ -3,7 +3,7 @@ import urllib.parse
 import uuid
 
 from .models import make_result, new_run_id
-from .transport_http import TransportError
+from .transport_http import PACKAGE_VERSION, TransportError
 
 # Timeout constants (seconds).
 # Editor execution is fast (no DLL transfer).
@@ -40,16 +40,19 @@ def read_code_from_args(args):
     raise ValueError("Missing code input")
 
 
-def execute_editor_request(post_json, parse_text_http_response, get_default_define_line, get_default_using_prefix, message, session_id, reset=False, invalidate_completion=None):
+def execute_editor_request(post_json, parse_text_http_response, get_default_define_line, get_default_using_prefix, message, session_id, reset=False, invalidate_completion=None, ephemeral=False):
     start = time.time()
     run_id = new_run_id()
     payload = {
+        "packageVersion": PACKAGE_VERSION,
         "uuid": session_id,
         "reset": reset,
         "defines": get_default_define_line(),
         "defaultUsing": get_default_using_prefix(),
         "content": message,
     }
+    if ephemeral:
+        payload["ephemeral"] = True
     try:
         raw = post_json("editor", payload, TIMEOUT_EXEC_EDITOR)
         if invalidate_completion:
@@ -59,10 +62,11 @@ def execute_editor_request(post_json, parse_text_http_response, get_default_defi
         return make_result(False, "execute", "system_error", 3, f"Error post: {e}", session_id, "editor", run_id, (time.time() - start) * 1000)
 
 
-def execute_runtime_request(post_json, parse_text_http_response, get_default_define_line, get_default_using_prefix, runtime_ip, runtime_port, runtime_dll_path, message, session_id, reset=False, invalidate_completion=None):
+def execute_runtime_request(post_json, parse_text_http_response, get_default_define_line, get_default_using_prefix, runtime_ip, runtime_port, runtime_dll_path, message, session_id, reset=False, invalidate_completion=None, ephemeral=False):
     start = time.time()
     run_id = new_run_id()
     payload = {
+        "packageVersion": PACKAGE_VERSION,
         "uuid": session_id,
         "reset": reset,
         "defines": get_default_define_line(),
@@ -72,6 +76,8 @@ def execute_runtime_request(post_json, parse_text_http_response, get_default_def
         "targetPort": runtime_port,
         "runtimeDllPath": runtime_dll_path,
     }
+    if ephemeral:
+        payload["ephemeral"] = True
     try:
         raw = post_json("compile", payload, TIMEOUT_EXEC_RUNTIME)
         if invalidate_completion:
@@ -81,15 +87,18 @@ def execute_runtime_request(post_json, parse_text_http_response, get_default_def
         return make_result(False, "unknown", "system_error", 3, f"Error post: {e}", session_id, "runtime", run_id, (time.time() - start) * 1000)
 
 
-def compile_editor_request(post_json, parse_compile_only_http_response, get_default_define_line, get_default_using_prefix, message, session_id):
+def compile_editor_request(post_json, parse_compile_only_http_response, get_default_define_line, get_default_using_prefix, message, session_id, ephemeral=False):
     start = time.time()
     run_id = new_run_id()
     payload = {
+        "packageVersion": PACKAGE_VERSION,
         "uuid": session_id,
         "defines": get_default_define_line(),
         "defaultUsing": get_default_using_prefix(),
         "content": message,
     }
+    if ephemeral:
+        payload["ephemeral"] = True
     try:
         raw = post_json("editor-compile", payload, TIMEOUT_COMPILE_EDITOR)
         return parse_compile_only_http_response(raw, session_id, "editor", run_id, (time.time() - start) * 1000)
@@ -99,10 +108,11 @@ def compile_editor_request(post_json, parse_compile_only_http_response, get_defa
         return make_result(False, "compile", "system_error", 3, str(e), session_id, "editor", run_id, (time.time() - start) * 1000)
 
 
-def compile_runtime_request(post_json, parse_compile_only_http_response, get_default_define_line, get_default_using_prefix, runtime_ip, runtime_port, runtime_dll_path, message, session_id):
+def compile_runtime_request(post_json, parse_compile_only_http_response, get_default_define_line, get_default_using_prefix, runtime_ip, runtime_port, runtime_dll_path, message, session_id, ephemeral=False):
     start = time.time()
     run_id = new_run_id()
     payload = {
+        "packageVersion": PACKAGE_VERSION,
         "uuid": session_id,
         "defines": get_default_define_line(),
         "defaultUsing": get_default_using_prefix(),
@@ -111,6 +121,8 @@ def compile_runtime_request(post_json, parse_compile_only_http_response, get_def
         "targetPort": runtime_port,
         "runtimeDllPath": runtime_dll_path,
     }
+    if ephemeral:
+        payload["ephemeral"] = True
     try:
         raw = post_json("runtime-compile", payload, TIMEOUT_COMPILE_RUNTIME)
         return parse_compile_only_http_response(raw, session_id, "runtime", run_id, (time.time() - start) * 1000)
@@ -120,15 +132,18 @@ def compile_runtime_request(post_json, parse_compile_only_http_response, get_def
         return make_result(False, "compile", "system_error", 3, str(e), session_id, "runtime", run_id, (time.time() - start) * 1000)
 
 
-def execute_compiled_payload(post_json_to_execute, parse_text_http_response, current_mode_name, session_id, dll_base64, class_name):
+def execute_compiled_payload(post_json_to_execute, parse_text_http_response, current_mode_name, session_id, dll_base64, class_name, ephemeral=False):
     start = time.time()
     run_id = new_run_id()
     payload = {
+        "packageVersion": PACKAGE_VERSION,
         "uuid": session_id,
         "reset": False,
         "dllBase64": dll_base64,
         "className": class_name,
     }
+    if ephemeral:
+        payload["ephemeral"] = True
     try:
         raw = post_json_to_execute(payload, TIMEOUT_EXEC_COMPILED)
         return parse_text_http_response(raw, "execute", session_id, current_mode_name(), run_id, (time.time() - start) * 1000)
@@ -140,6 +155,7 @@ def request_completion(post_json, parse_completion_http_response, current_mode_n
     start = time.time()
     run_id = new_run_id()
     payload = {
+        "packageVersion": PACKAGE_VERSION,
         "uuid": session_id,
         "code": code,
         "cursorPosition": cursor_position,

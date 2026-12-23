@@ -1,6 +1,11 @@
 import json as _json
+import re
 import urllib.error
 import urllib.request
+
+
+PACKAGE_VERSION = "2.6.0"
+_VERSIONED_ROUTES = {"command", "batch", "refresh", "editor", "compile", "editor-compile", "runtime-compile", "completion", "execute"}
 
 
 class TransportError(Exception):
@@ -39,14 +44,38 @@ def _open(request, timeout_seconds):
         raise TransportError(str(getattr(e, "reason", e))) from e
 
 
+def _require_compatible_service(base_url, timeout_seconds):
+    # The 2.5 health handler evicts idle sessions; keep the preflight read-only.
+    try:
+        raw = _post(f"{base_url}/health/probe", timeout_seconds=timeout_seconds)
+    except TransportError as exc:
+        if isinstance(exc.__cause__, urllib.error.HTTPError) and exc.__cause__.code == 404:
+            raise TransportError("No health probe endpoint (/health/probe). Upgrade the Editor package and rebuild the Player.") from exc
+        raise
+    try:
+        envelope = _json.loads(raw)
+        health = _json.loads(envelope["dataJson"])
+        version = health.get("packageVersion")
+        if (envelope.get("ok") is True and health.get("ok") is True
+                and isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                and version.split(".")[:2] == PACKAGE_VERSION.split(".")[:2]):
+            return
+    except (ValueError, KeyError, TypeError, AttributeError):
+        version = None
+    raise TransportError(f"Package version mismatch (core {PACKAGE_VERSION}, service {version or 'missing'}). "
+                         "Upgrade the Editor package and rebuild the Player on the same major.minor line.")
+
+
 def post_json(server_base_url, endpoint, payload, timeout_seconds):
+    if endpoint in _VERSIONED_ROUTES:
+        payload = dict(payload, packageVersion=PACKAGE_VERSION)
+        _require_compatible_service(server_base_url, timeout_seconds)
     url = f"{server_base_url}/{endpoint}"
     return _post(url, json=payload, timeout_seconds=timeout_seconds)
 
 
 def post_json_to_execute(execute_base_url, payload, timeout_seconds):
-    url = f"{execute_base_url}/execute"
-    return _post(url, json=payload, timeout_seconds=timeout_seconds)
+    return post_json(execute_base_url, "execute", payload, timeout_seconds)
 
 
 def post_binary(url, body, timeout_seconds):

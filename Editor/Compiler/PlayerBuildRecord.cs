@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEditor.Build;
@@ -107,8 +109,10 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             var graph = FindPlayerGraph(projectRoot, engineDirectory, backend, development, outputPath,
                 installInBuildFolder, appBundle, stagedOutput);
             var (strippedAssembliesPath, bclMscorlibPath, engineAssembly) =
-                ParseLinkerArguments(ReadLinkerCommandLine(projectRoot, graph), backend);
-            var defines = ReadPlayerDefines(Path.Combine(projectRoot, "Library/Bee/artifacts"), development, engineAssembly, backend);
+                ParseLinkerArguments(ReadLinkerCommandLine(projectRoot, graph, out var graphResponses), backend);
+            var stagingArea = ReadStagingArea(projectRoot, graph);
+            var defines = ReadPlayerDefines(projectRoot, Path.Combine(projectRoot, "Library/Bee/artifacts"), development,
+                engineAssembly, engineDirectory, stagingArea, backend, graphResponses);
             if (string.IsNullOrEmpty(defines))
             {
                 throw new InvalidOperationException("Could not identify the compiler arguments for this player's target and backend.");
@@ -180,6 +184,26 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             return matches[0];
         }
 
+        private static string ReadStagingArea(string projectRoot, string graphPath)
+        {
+            const string dagSuffix = ".dag.json";
+            var inputPath = graphPath.EndsWith(dagSuffix, StringComparison.OrdinalIgnoreCase)
+                ? graphPath.Substring(0, graphPath.Length - dagSuffix.Length) + "-inputdata.json"
+                : null;
+            if (!string.IsNullOrEmpty(inputPath) && File.Exists(inputPath))
+            {
+                var config = JsonUtility.FromJson<PlayerGraphInput>(
+                    File.ReadAllText(inputPath).Replace(PlayerBuildConfigKey, "\"" + nameof(PlayerGraphInput.PlayerBuildConfig) + "\""))
+                    ?.PlayerBuildConfig;
+                if (!string.IsNullOrEmpty(config?.StagingArea))
+                {
+                    return NormalizePath(projectRoot, config.StagingArea, false);
+                }
+            }
+
+            return NormalizePath(projectRoot, "Temp/StagingArea", false);
+        }
+
         /// <summary>
         /// Unity 6 names the backend, as IL2CPP or Mono; Unity 2022 records only whether
         /// it was IL2CPP.
@@ -228,14 +252,34 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         /// reference. A graph with no linker step, or several, has nothing to say which
         /// stripped assemblies this player shipped.
         /// </summary>
-        private static string ReadLinkerCommandLine(string projectRoot, string graphPath)
+        private static string ReadLinkerCommandLine(string projectRoot, string graphPath, out HashSet<string> graphResponses)
         {
             if (!File.Exists(graphPath))
             {
                 throw new InvalidOperationException($"The player graph {graphPath} is missing.");
             }
 
-            var linkers = (JsonUtility.FromJson<BeeGraph>(File.ReadAllText(graphPath))?.Nodes ?? Array.Empty<BeeNode>())
+            var nodes = JsonUtility.FromJson<BeeGraph>(File.ReadAllText(graphPath))?.Nodes ?? Array.Empty<BeeNode>();
+            graphResponses = new HashSet<string>(Path.DirectorySeparatorChar == '\\' ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            foreach (var node in nodes)
+            {
+                if (node?.Action == null || node.Action.IndexOf('@') < 0
+                    || node.Annotation?.StartsWith("UnityLinker ", StringComparison.Ordinal) == true)
+                {
+                    continue;
+                }
+
+                foreach (Match token in s_CommandLineToken.Matches(node.Action))
+                {
+                    var value = token.Value.Replace("\"", "");
+                    if (value.StartsWith("@", StringComparison.Ordinal) && value.EndsWith(".rsp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        graphResponses.Add(NormalizePath(projectRoot, value.Substring(1), false));
+                    }
+                }
+            }
+
+            var linkers = nodes
                 .Where(node => node?.Annotation?.StartsWith("UnityLinker ", StringComparison.Ordinal) == true)
                 .ToArray();
             if (linkers.Length != 1)
@@ -333,9 +377,11 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         /// behind asmdefs has none, and any player assembly will do -- they differ only
         /// in the versionDefines each package declares for itself.
         /// </summary>
-        private static string ReadPlayerDefines(string artifacts, bool development, string engineAssembly, string backend)
+        private static string ReadPlayerDefines(string projectRoot, string artifacts, bool development, string engineAssembly,
+            string playerSupport, string stagingArea, string backend, HashSet<string> graphResponses)
         {
             const string definePrefix = "-define:";
+            const string referencePrefix = "-r:";
 
             var backendDefine = string.Equals(backend, "Il2Cpp", StringComparison.OrdinalIgnoreCase) ? "ENABLE_IL2CPP"
                 : string.Equals(backend, "Mono", StringComparison.OrdinalIgnoreCase) ? "ENABLE_MONO" : null;
@@ -344,47 +390,183 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 return "";
             }
 
+            var normalizedEngine = NormalizePath(projectRoot, engineAssembly, false);
+            var supportPrefix = ToDirectoryPrefix(projectRoot, playerSupport);
+            var stagingPrefix = ToDirectoryPrefix(projectRoot, stagingArea);
+
+            bool InGraph(string path) => graphResponses?.Contains(NormalizePath(projectRoot, path, false)) == true;
             var candidates = Directory.GetDirectories(artifacts, "*.dag")
                 .SelectMany(dag => Directory.GetFiles(dag, "*.rsp"))
-                .OrderByDescending(rsp => Path.GetFileName(rsp) == "Assembly-CSharp.rsp")
-                .ThenByDescending(rsp => File.GetLastWriteTimeUtc(rsp));
+                .OrderByDescending(InGraph)
+                .ThenByDescending(rsp => Path.GetFileName(rsp) == "Assembly-CSharp.rsp")
+                .ThenByDescending(rsp => File.GetLastWriteTimeUtc(rsp))
+                .Select(rsp =>
+                {
+                    var lines = File.ReadAllLines(rsp).Select(raw => raw.Trim()).ToArray();
+                    return (rsp, lines, references: lines
+                        .Where(line => line.StartsWith(referencePrefix, StringComparison.Ordinal))
+                        .Select(line => NormalizePath(projectRoot, line.Substring(referencePrefix.Length).Trim('"'), false))
+                        .ToArray());
+                })
+                // Editor/player and Development/Release builds run through separate Bee graphs.
+                .Where(candidate => !candidate.lines.Contains(definePrefix + "UNITY_EDITOR")
+                    && candidate.lines.Contains(definePrefix + "DEVELOPMENT_BUILD") == development
+                    && candidate.lines.Contains(definePrefix + backendDefine))
+                .ToArray();
 
-            foreach (var rsp in candidates)
+            string SelectDefines(string source)
             {
-                var lines = File.ReadAllLines(rsp).Select(raw => raw.Trim()).ToArray();
-
-                // Editor and player assemblies are compiled through separate Bee graphs.
-                // The player's is told apart by what its rsp does not define rather than
-                // by directory name, which encodes the target and configuration in a form
-                // Unity does not document.
-                if (lines.Contains(definePrefix + "UNITY_EDITOR"))
+                var matches = candidates.Where(candidate => candidate.references.Contains(source, StringComparer.OrdinalIgnoreCase)).ToArray();
+                if (matches.Length == 0)
                 {
-                    continue;
+                    return "";
                 }
 
-                // Development and release players are compiled through separate graphs as
-                // well, told apart the same way.
-                if (lines.Contains(definePrefix + "DEVELOPMENT_BUILD") != development)
+                // Timestamps can choose between asmdefs, never between conflicting builds of one assembly.
+                var preferred = matches[0];
+                var assembly = Path.GetFileName(preferred.rsp);
+                var symbols = new HashSet<string>(preferred.lines.Where(line => line.StartsWith(definePrefix, StringComparison.Ordinal)));
+                foreach (var other in matches.Skip(1))
                 {
-                    continue;
+                    if (string.Equals(Path.GetFileName(other.rsp), assembly, StringComparison.OrdinalIgnoreCase)
+                        && InGraph(other.rsp) == InGraph(preferred.rsp)
+                        && !symbols.SetEquals(other.lines.Where(line => line.StartsWith(definePrefix, StringComparison.Ordinal))))
+                    {
+                        throw new InvalidOperationException($"Ambiguous compiler defines for {assembly}: {preferred.rsp} and {other.rsp}.");
+                    }
                 }
 
-                // A cached rebuild need not touch its rsp. Match the linker inputs,
-                // not timestamps from another target/backend built more recently.
-                if (!lines.Contains(definePrefix + backendDefine)
-                    || !lines.Any(line => line.StartsWith("-r:", StringComparison.Ordinal)
-                        && string.Equals(line.Substring(3).Trim('"').Replace('\\', '/'),
-                            engineAssembly.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase)))
-                {
-                    continue;
-                }
-
-                return string.Join(";", lines
-                    .Where(line => line.StartsWith(definePrefix, StringComparison.Ordinal))
-                    .Select(line => line.Substring(definePrefix.Length)));
+                return FormatDefines(preferred.lines, definePrefix);
             }
 
-            return "";
+            // Stage 1: global exact match always wins, regardless of another variant's timestamp.
+            var exact = SelectDefines(normalizedEngine);
+            if (exact.Length != 0)
+            {
+                return exact;
+            }
+
+            // Stage 2: controlled fallback only when the linker input is confirmed to reside
+            // inside this build's staging area rather than another target or support directory.
+            if (supportPrefix == null
+                || stagingPrefix == null
+                || !IsPathUnderDirectory(normalizedEngine, stagingPrefix)
+                || IsPathUnderDirectory(normalizedEngine, supportPrefix))
+            {
+                return "";
+            }
+
+            var engineFileName = Path.GetFileName(normalizedEngine);
+            var distinctSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var candidate in candidates)
+            {
+                var matchedSources = candidate.references
+                    .Where(reference => IsPathUnderDirectory(reference, supportPrefix)
+                        && string.Equals(Path.GetFileName(reference), engineFileName, StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                if (matchedSources.Length == 0)
+                {
+                    continue;
+                }
+
+                foreach (var source in matchedSources)
+                {
+                    distinctSources.Add(source);
+                }
+            }
+
+            if (distinctSources.Count == 0)
+            {
+                return "";
+            }
+
+            // When the staged copy exists on disk, compare size + SHA-256 against any existing
+            // candidate source files so mismatches are discarded and identical copies disambiguate.
+            if (File.Exists(normalizedEngine))
+            {
+                var stagedIdentity = ComputeFileIdentity(normalizedEngine);
+                var verifiedSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var survivingSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var mismatchedCount = 0;
+
+                foreach (var source in distinctSources)
+                {
+                    if (!File.Exists(source))
+                    {
+                        survivingSources.Add(source);
+                        continue;
+                    }
+
+                    if (ComputeFileIdentity(source).Equals(stagedIdentity))
+                    {
+                        verifiedSources.Add(source);
+                        survivingSources.Add(source);
+                    }
+                    else
+                    {
+                        mismatchedCount++;
+                    }
+                }
+
+                if (verifiedSources.Count > 0)
+                {
+                    distinctSources = verifiedSources;
+                }
+                else if (mismatchedCount > 0)
+                {
+                    return "";
+                }
+                else
+                {
+                    distinctSources = survivingSources;
+                }
+
+                if (distinctSources.Count == 0)
+                {
+                    return "";
+                }
+            }
+
+            if (distinctSources.Count > 1)
+            {
+                throw new InvalidOperationException(
+                    $"Ambiguous staged engine assembly '{engineAssembly}': matched multiple player support sources ({string.Join(", ", distinctSources.OrderBy(s => s, StringComparer.OrdinalIgnoreCase))}).");
+            }
+
+            return SelectDefines(distinctSources.First());
+        }
+
+        private static string FormatDefines(string[] lines, string definePrefix)
+        {
+            return string.Join(";", lines
+                .Where(line => line.StartsWith(definePrefix, StringComparison.Ordinal))
+                .Select(line => line.Substring(definePrefix.Length)));
+        }
+
+        private static string ToDirectoryPrefix(string projectRoot, string directory)
+        {
+            if (string.IsNullOrEmpty(directory))
+            {
+                return null;
+            }
+
+            return NormalizePath(projectRoot, directory, false) + "/";
+        }
+
+        private static bool IsPathUnderDirectory(string path, string directoryPrefix)
+        {
+            return directoryPrefix != null && path.StartsWith(directoryPrefix, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static (long length, string sha256) ComputeFileIdentity(string path)
+        {
+            var length = new FileInfo(path).Length;
+            using var sha = SHA256.Create();
+            using var stream = File.OpenRead(path);
+            var hash = BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
+            return (length, hash);
         }
 
         [Serializable]
@@ -398,6 +580,7 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
         private class PlayerGraphConfig
         {
             public string DestinationPath;
+            public string StagingArea;
             public string PlayerPackage;
             public bool UseIl2Cpp;
             public string ScriptingBackend;

@@ -687,7 +687,7 @@ class PromptToolkitIntegrationTests(unittest.TestCase):
             self.assertIn("List<int>", preview_text)
             self.assertIn("= true", preview_text)
             self.assertIn("(string)null", preview_text)
-            self.assertIn('string player = "Codex"', preview_text)
+            self.assertIn('string player = "Player"', preview_text)
             self.assertIn('Debug.Log($"Player:{player}', preview_text)
             self.assertLessEqual(len(preview_text.splitlines()), 9)
             self.assertTrue(any("pygments." in style for style, _text, *_rest in preview_fragments))

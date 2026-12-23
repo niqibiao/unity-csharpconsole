@@ -8,7 +8,8 @@ namespace Zh1Zh1.CSharpConsole.Service
     /// <summary>
     /// The compile sets this editor holds, and which player build each one is for.
     ///
-    /// A compile set is the zip a player build leaves beside itself: the assemblies it
+    /// A compile set is the zip a player build exports (Library/CSharpConsoleCompileSet.zip
+    /// by default, or the path configured in Project Settings > C# Console): the assemblies it
     /// shipped, the symbols it was compiled with (<see cref="DefinesFileName"/>) and the
     /// build it came from (<see cref="GuidFileName"/>). Registering one ties it to that
     /// build, so every later runtime compile for a player reporting the build finds it

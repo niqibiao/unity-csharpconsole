@@ -5,13 +5,13 @@
 **Interactive C# REPL for Unity — powered by Roslyn**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Unity](https://img.shields.io/badge/Unity-2022-black.svg?logo=unity)](https://unity.com/)
+[![Unity](https://img.shields.io/badge/Unity-2022.3%20%2F%202023%20%2F%206000-black.svg?logo=unity)](https://unity.com/)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-blueviolet.svg?logo=anthropic)](https://claude.ai/code)
 [![Codex](https://img.shields.io/badge/Codex-black.svg?logo=openai&logoColor=white)](https://github.com/openai/codex)
 [![UPM](https://img.shields.io/badge/UPM-Package-brightgreen.svg)](package.json)
 
 Execute C# code on the fly in Unity Editor & Runtime — no compilation wait, no boilerplate,<br/>
-full access to your project's live state. **Editor zero-config, Development Players start it automatically.**
+full access to your project's live state. **Editor zero-config; Development Players auto-start on Unity 6000.0.31f1+ / 6000.1+ (one-line init on earlier versions).**
 
 [Features](#features) · [Installation](#installation) · [Quick Start](#quick-start) · [REPL Usage](#repl-usage) · [Extending Commands](#extending-commands)
 
@@ -82,6 +82,8 @@ m.mp34  →  m.MultiplyPoint3x4
 
 ## ⚙ Installation
 
+**2.6 upgrade:** Install the CLI and package on the same 2.6.x line and rebuild the Player. Patch differences are supported. REPL requests require a matching `packageVersion`; `/health` remains available for diagnostics. An older Editor may change its own compiler state before the Player rejects it. Start a new session after upgrading; never automatically replay submissions.
+
 Add via `Packages/manifest.json`:
 
 ```json
@@ -117,9 +119,25 @@ Or reference as a local package:
 
 ### Runtime — Automatic Startup
 
-A Development Player starts the HTTP service after its first scene loads, even when the project does not reference the package from its scripts. The runtime service is excluded from non-Development builds.
+On **Unity `6000.0.31f1+` and `6000.1+`**, a Development Player starts the HTTP service automatically via `[RuntimeInitializeOnLoadMethod]` after its first scene loads, even when the project does not reference the package from its scripts. The runtime service is excluded from non-Development builds.
 
-To turn off automatic startup, add `ZH1ZH1_CSC_DISABLE_AUTOSTART` to the target's **Scripting Define Symbols**. Game code can still call `Zh1Zh1.CSharpConsole.RuntimeInitializer.ConsoleInitialize()` on the main thread in a Development Player to start the service explicitly or earlier. Repeated calls reuse the service.
+On **Unity `2022.3.x`, `2023.x`, and `6000.0.0f1`–`6000.0.30f1`**, Unity skips `[RuntimeInitializeOnLoadMethod]` startup scanning for `.asmdef` assemblies constrained by `DEVELOPMENT_BUILD` ([UUM-85476](https://issuetracker.unity3d.com/product/unity/issues/guid/UUM-85476); fixed via `UUM-84208` in [6000.0.31f1](https://unity.com/releases/editor/whats-new/6000.0.31f1) and [6000.1.0f1](https://unity.com/releases/editor/whats-new/6000.1.0f1), not backported to `2022.3.x`). On these versions, call `Zh1Zh1.CSharpConsole.RuntimeInitializer.ConsoleInitialize()` on the main thread from a startup script (such as `MonoBehaviour.Awake()`) guarded by `#if DEVELOPMENT_BUILD` (and reference `Zh1Zh1.CSharpConsole.Runtime` in your asmdef if using one):
+
+```csharp
+using UnityEngine;
+
+public class ConsoleBootstrap : MonoBehaviour
+{
+    private void Awake()
+    {
+#if DEVELOPMENT_BUILD
+        Zh1Zh1.CSharpConsole.RuntimeInitializer.ConsoleInitialize();
+#endif
+    }
+}
+```
+
+To turn off automatic startup on `6000.0.31f1+` / `6000.1+`, add `ZH1ZH1_CSC_DISABLE_AUTOSTART` to the target's **Scripting Define Symbols**. Game code can still call `Zh1Zh1.CSharpConsole.RuntimeInitializer.ConsoleInitialize()` on the main thread in a Development Player to start the service explicitly or earlier; repeated calls reuse the service.
 
 Built-in commands work without HybridCLR. Executing arbitrary C# submissions in an IL2CPP Player requires **HybridCLR** for `Assembly.Load`.
 
@@ -157,7 +175,7 @@ python "Editor/ExternalTool~/console-client/csharp_repl.py" \
   --compile-ip 127.0.0.1 --compile-port 14500
 ```
 
-Python 3.7+ is required. Python dependencies (`requests`, `prompt_toolkit`, `Pygments`) are installed automatically on first launch.
+Python 3.7+ is required. Python dependencies (`prompt_toolkit`, `Pygments`, `pyperclip`) are installed automatically on first launch.
 
 ### Compile Set Alignment
 
@@ -285,12 +303,8 @@ Tab completion works for both command names and argument names.
 > 39 actions need the editor and say so when a player receives them. The other 23 also answer in a player: `runtime/info`, `scene/hierarchy`, `gameobject/*`, `transform/set`, `component/*`, `screenshot/game_view`, `profiler/start|stop|status`, `session/*` and `command/*`. A player has no undo stack, so mutations made there cannot be reversed, and `component/get|modify` only covers components the project declares — built-in components keep their state in native properties rather than serialized fields.
 >
 > `prefab/asset_*` edit the asset on disk without opening a scene. They address children by the identity selector returned from `asset_hierarchy` (`gid:<guid>:<localFileId>`), not by name path.
-
-In 2.4.0, scene and prefab hierarchy results report `nodeCount`, `truncated`, and
-`truncationReasons`: `requested_depth`, `node_limit` (5000 nodes), or `depth_limit`
-(depth 128, with the root at 0). `depth=-1` retains the safety limits. Component
-inspection and hierarchy results return namespace-qualified type names that can
-be passed directly as `typeName`, such as `Game.GameEntry`.
+>
+> Scene and prefab hierarchy results report `nodeCount`, `truncated`, and `truncationReasons`: `requested_depth`, `node_limit` (5000 nodes), or `depth_limit` (depth 128, with the root at 0). `depth=-1` retains the safety limits. Component inspection and hierarchy results return namespace-qualified type names that can be passed directly as `typeName`, such as `Game.ConsoleBootstrap`.
 >
 > `editor/test.*` require `com.unity.test-framework` in the consuming project; without it they stay registered but return an explanatory error.
 
@@ -304,13 +318,13 @@ See the full guide: **[Extending Commands](Docs~/ExtendingCommands.md)**
 
 | Dependency | Version |
 |------------|---------|
-| Unity | 2022.3+ |
+| Unity | 2022.3 / 2023 / 6000 (Unity 6) — tested on 2022.3 and 6000.0 |
 | Python | 3.7+ (on system `PATH`) |
 | Windows Terminal | Optional (falls back to Python directly) |
 
 ## 🔗 Related Projects
 
-- **[unity-cli-plugin](https://github.com/niqibiao/unity-cli-plugin)** — Non-interactive CLI for the same HTTP service, designed for scripting and automation workflows.
+- **[unity-cli-skill](https://github.com/niqibiao/unity-cli-skill)** — Non-interactive CLI for the same HTTP service, designed for scripting and automation workflows.
 - **[python-prompt-toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit)** — Terminal UI library powering the REPL's interactive interface.
 - **[HybridCLR](https://github.com/focus-creative-games/hybridclr)** — IL2CPP hot-reload solution enabling `Assembly.Load` in Runtime mode.
 

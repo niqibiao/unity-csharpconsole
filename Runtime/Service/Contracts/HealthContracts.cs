@@ -80,6 +80,7 @@ namespace Zh1Zh1.CSharpConsole.Service
     [Serializable]
     internal class RefreshRequest
     {
+        public string packageVersion;
         public bool exitPlayModeIfNeeded;
         public string[] changedFiles;
     }

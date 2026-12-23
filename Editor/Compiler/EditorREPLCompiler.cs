@@ -1,13 +1,33 @@
 using System.Linq;
+using System.Threading;
 using UnityEditor.Compilation;
 
 namespace Zh1Zh1.CSharpConsole.Editor.Compiler
 {
     public class EditorREPLCompiler : BaseREPLCompiler
     {
-        public EditorREPLCompiler(string defaultDefines)
-            : base("EditorScript_", defaultDefines ?? "", cacheReferences: true)
+        private static string s_CachedDefaultDefines = "";
+
+        public EditorREPLCompiler(string defaultDefines = null)
+            : base("EditorScript_", defaultDefines ?? Volatile.Read(ref s_CachedDefaultDefines) ?? "", cacheReferences: true)
         {
+        }
+
+        public static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileStateless(
+            string code,
+            string defines = null,
+            string defaultUsing = null,
+            string fallbackDefaultDefines = null)
+        {
+            var effectiveDefaultDefines = fallbackDefaultDefines ?? Volatile.Read(ref s_CachedDefaultDefines) ?? "";
+            return CompileStatelessCore(
+                code,
+                defines,
+                defaultUsing,
+                defaultDefines: effectiveDefaultDefines,
+                runtimeDllPath: null,
+                ignoreRequestDefines: false,
+                useOnlyRuntimeReferences: false);
         }
 
         // Must be called on the main thread — GetDefinesFromAssemblyName
@@ -19,10 +39,13 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
             if (defines == null || defines.Length == 0)
             {
                 ConsoleLog.Warning($"Unable to resolve scripting defines for assembly '{assemblyName}'. Falling back to empty define set.");
+                Volatile.Write(ref s_CachedDefaultDefines, string.Empty);
                 return string.Empty;
             }
 
-            return string.Join(";", defines.Where(symbol => !string.IsNullOrWhiteSpace(symbol)).Distinct());
+            var resolved = string.Join(";", defines.Where(symbol => !string.IsNullOrWhiteSpace(symbol)).Distinct());
+            Volatile.Write(ref s_CachedDefaultDefines, resolved);
+            return resolved;
         }
     }
 }

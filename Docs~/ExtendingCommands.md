@@ -285,9 +285,7 @@ internal static class MyCommandDiscovery
 #endif
 ```
 
-Place the Player callback in an asmdef that Unity's startup scan can see. In
-Unity 2022, an asmdef constrained by `DEVELOPMENT_BUILD` can be skipped by that
-scan. The example uses source guards so the asmdef itself can be unconstrained.
+Place the Player callback in an asmdef that Unity's startup scan can see. On Unity `2022.3.x`, `2023.x`, and `6000.0.0f1`–`6000.0.30f1`, an asmdef constrained by `DEVELOPMENT_BUILD` is skipped by that scan ([UUM-85476](https://issuetracker.unity3d.com/product/unity/issues/guid/UUM-85476); fixed via `UUM-84208` in [6000.0.31f1](https://unity.com/releases/editor/whats-new/6000.0.31f1) and [6000.1.0f1](https://unity.com/releases/editor/whats-new/6000.1.0f1), not backported to `2022.3.x`). The example uses source guards so the asmdef itself can be unconstrained.
 
 A non-empty `handlerTypes` list replaces custom assembly scanning; built-ins
 remain available. For assembly scanning, leave `handlerTypes` empty and use
@@ -312,6 +310,7 @@ The `/batch` endpoint executes multiple commands in a single HTTP request, reduc
 
 ```json
 {
+  "packageVersion": "2.6.0",
   "commands": [
     { "commandNamespace": "gameobject", "action": "create", "argsJson": "{\"name\":\"Player\"}" },
     { "commandNamespace": "component", "action": "add", "argsJson": "{\"path\":\"Player\",\"typeName\":\"Rigidbody\"}" }

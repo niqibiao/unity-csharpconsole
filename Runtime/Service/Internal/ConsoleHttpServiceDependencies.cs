@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Net;
 using System.Threading.Tasks;
-using Zh1Zh1.CSharpConsole.Interface;
 
 namespace Zh1Zh1.CSharpConsole.Service.Internal
 {
@@ -12,15 +11,15 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
             HttpEnvelopeFactory envelopeFactory,
             Func<HealthResponse> buildHealthResponseSnapshot,
             Func<HttpListenerContext, HttpResponseEnvelope, string, Task> writeEnvelopeResponseAsync,
-            Func<string, IREPLCompiler> fetchEditorReplCompiler,
-            Func<string, string, IREPLCompiler> fetchRuntimeReplCompiler,
+            Func<string, CompilerBorrowScope> borrowEditorReplCompiler,
+            Func<string, string, CompilerBorrowScope> borrowRuntimeReplCompiler,
             Func<string, string> findRuntimeCompileSet)
         {
             EnvelopeFactory = envelopeFactory;
             BuildHealthResponseSnapshot = buildHealthResponseSnapshot;
             WriteEnvelopeResponseAsync = writeEnvelopeResponseAsync;
-            FetchEditorReplCompiler = fetchEditorReplCompiler;
-            FetchRuntimeReplCompiler = fetchRuntimeReplCompiler;
+            BorrowEditorReplCompiler = borrowEditorReplCompiler;
+            BorrowRuntimeReplCompiler = borrowRuntimeReplCompiler;
             FindRuntimeCompileSet = findRuntimeCompileSet;
         }
 
@@ -30,9 +29,9 @@ namespace Zh1Zh1.CSharpConsole.Service.Internal
 
         public Func<HttpListenerContext, HttpResponseEnvelope, string, Task> WriteEnvelopeResponseAsync { get; }
 
-        public Func<string, IREPLCompiler> FetchEditorReplCompiler { get; }
+        public Func<string, CompilerBorrowScope> BorrowEditorReplCompiler { get; }
 
-        public Func<string, string, IREPLCompiler> FetchRuntimeReplCompiler { get; }
+        public Func<string, string, CompilerBorrowScope> BorrowRuntimeReplCompiler { get; }
 
         public Func<string, string> FindRuntimeCompileSet { get; }
 

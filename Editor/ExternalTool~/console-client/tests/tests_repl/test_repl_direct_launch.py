@@ -54,43 +54,43 @@ class ReplDirectLaunchHelpersTests(unittest.TestCase):
         command_line = (
             '"C:/Program Files/Unity/Editor/Unity.exe" '
             '-batchmode '
-            '-projectPath "E:/Unity Projects/PackagesDemo" '
+            '-projectPath "C:/Projects/Sample Game" '
             '-logFile -'
         )
 
         project_path = direct_launch.extract_project_path_from_command_line(command_line)
 
-        self.assertEqual(project_path, "E:/Unity Projects/PackagesDemo")
+        self.assertEqual(project_path, "C:/Projects/Sample Game")
 
     def test_extract_project_path_from_command_line_parses_unquoted_project_path(self):
         command_line = (
             '"C:/Program Files/Unity/Editor/Unity.exe" '
             '-batchmode '
-            '-projectPath E:/UnityProjects/PackagesDemo '
+            '-projectPath C:/Projects/SampleGame '
             '-logFile -'
         )
 
         project_path = direct_launch.extract_project_path_from_command_line(command_line)
 
-        self.assertEqual(project_path, "E:/UnityProjects/PackagesDemo")
+        self.assertEqual(project_path, "C:/Projects/SampleGame")
 
     def test_extract_project_path_from_command_line_parses_lowercase_projectpath(self):
         command_line = (
             '"C:/Program Files/Unity/Editor/Unity.exe" '
             '-batchmode '
-            '-projectpath "E:/UnityProjects/LowerCaseFlag" '
+            '-projectpath "C:/Projects/LowerCaseFlag" '
             '-logFile -'
         )
 
         project_path = direct_launch.extract_project_path_from_command_line(command_line)
 
-        self.assertEqual(project_path, "E:/UnityProjects/LowerCaseFlag")
+        self.assertEqual(project_path, "C:/Projects/LowerCaseFlag")
 
     def test_parse_windows_unity_processes_json_parses_pid_start_and_command_line(self):
         output = (
             '[{"ProcessId":4132,"CreationDate":"20260330091501.123456+480",'
             '"CommandLine":"C:/Program Files/Unity/Editor/Unity.exe '
-            '-projectpath E:/UnityProjects/PackagesDemo"}]'
+            '-projectpath C:/Projects/SampleGame"}]'
         )
 
         processes = direct_launch.parse_windows_unity_processes_json(output)
@@ -110,7 +110,7 @@ class ReplDirectLaunchHelpersTests(unittest.TestCase):
         fake_process = {
             "pid": 111,
             "create_time": 1000,
-            "command_line": '"Unity.exe" -projectPath "E:/UnityProjects/Healthy"',
+            "command_line": '"Unity.exe" -projectPath "C:/Projects/Healthy"',
         }
         fake_state = {"effectivePort": 14523}
 
@@ -121,14 +121,14 @@ class ReplDirectLaunchHelpersTests(unittest.TestCase):
 
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["port"], 14523)
-        read_state.assert_called_once_with("E:/UnityProjects/Healthy")
+        read_state.assert_called_once_with("C:/Projects/Healthy")
         probe_health.assert_called_once_with(direct_launch.DEFAULT_LOOPBACK_HOST, 14523)
 
     def test_discover_direct_launch_candidates_skips_instance_without_refresh_state_port(self):
         fake_process = {
             "pid": 111,
             "create_time": 1000,
-            "command_line": '"Unity.exe" -projectPath "E:/UnityProjects/Healthy"',
+            "command_line": '"Unity.exe" -projectPath "C:/Projects/Healthy"',
         }
 
         with mock.patch.object(direct_launch, "list_unity_editor_processes", return_value=[fake_process]), \
@@ -137,15 +137,15 @@ class ReplDirectLaunchHelpersTests(unittest.TestCase):
             result = direct_launch.discover_direct_launch_candidates()
 
         self.assertEqual(result, [])
-        read_state.assert_called_once_with("E:/UnityProjects/Healthy")
+        read_state.assert_called_once_with("C:/Projects/Healthy")
         probe_health.assert_not_called()
 
     def test_list_unity_editor_processes_skips_batchmode_workers(self):
         output = (
             '[{"ProcessId":4132,"CreationDate":"20260330091501.123456+480",'
-            '"CommandLine":"Unity.exe -projectPath E:/UnityProjects/PackagesDemo"},'
+            '"CommandLine":"Unity.exe -projectPath C:/Projects/SampleGame"},'
             '{"ProcessId":4133,"CreationDate":"20260330091501.123456+480",'
-            '"CommandLine":"Unity.exe -batchMode -name AssetImportWorker0 -projectPath E:/UnityProjects/PackagesDemo"}]'
+            '"CommandLine":"Unity.exe -batchMode -name AssetImportWorker0 -projectPath C:/Projects/SampleGame"}]'
         )
 
         processes = direct_launch.parse_windows_unity_processes_json(output)
@@ -157,12 +157,12 @@ class ReplDirectLaunchHelpersTests(unittest.TestCase):
             {
                 "pid": 111,
                 "create_time": 1000,
-                "command_line": '"Unity.exe" -projectPath "E:/UnityProjects/Healthy"',
+                "command_line": '"Unity.exe" -projectPath "C:/Projects/Healthy"',
             },
             {
                 "pid": 222,
                 "create_time": 2000,
-                "command_line": '"Unity.exe" -projectPath "E:/UnityProjects/Unhealthy"',
+                "command_line": '"Unity.exe" -projectPath "C:/Projects/Unhealthy"',
             },
         ]
 
@@ -174,7 +174,7 @@ class ReplDirectLaunchHelpersTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["pid"], 111)
         self.assertEqual(result[0]["port"], 14500)
-        self.assertEqual(result[0]["projectPath"], "E:/UnityProjects/Healthy")
+        self.assertEqual(result[0]["projectPath"], "C:/Projects/Healthy")
 
     def test_probe_editor_health_uses_post_with_json_and_timeout(self):
         response = mock.MagicMock()
@@ -198,26 +198,26 @@ class ReplDirectLaunchHelpersTests(unittest.TestCase):
         candidate = {
             "pid": 31415,
             "start": "2026-03-30 09:15:00",
-            "projectPath": "E:/UnityProjects/PackagesDemo",
+            "projectPath": "C:/Projects/SampleGame",
         }
 
         label = direct_launch.format_direct_launch_candidate_label(candidate)
 
         self.assertEqual(
             label,
-            "PID 31415 | E:/UnityProjects/PackagesDemo",
+            "PID 31415 | C:/Projects/SampleGame",
         )
 
     def test_format_direct_launch_candidate_label_uses_only_pid_and_project_path(self):
         candidate = {
             "pid": 31415,
             "start": "2026-03-30 09:15:00",
-            "projectPath": "E:/UnityProjects/PackagesDemo",
+            "projectPath": "C:/Projects/SampleGame",
         }
 
         label = direct_launch.format_direct_launch_candidate_label(candidate)
 
-        self.assertEqual(label, "PID 31415 | E:/UnityProjects/PackagesDemo")
+        self.assertEqual(label, "PID 31415 | C:/Projects/SampleGame")
         self.assertNotIn("2026-03-30 09:15:00", label)
 
 

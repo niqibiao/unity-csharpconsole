@@ -1,4 +1,3 @@
-using UnityEngine;
 using Zh1Zh1.CSharpConsole.Service;
 
 namespace Zh1Zh1.CSharpConsole.Editor.Compiler
@@ -23,6 +22,24 @@ namespace Zh1Zh1.CSharpConsole.Editor.Compiler
                 ignoreRequestDefines: isBuildCompileSet, useOnlyRuntimeReferences: isBuildCompileSet)
         {
             ConsoleLog.Debug($"RuntimeREPLCompiler created with runtimeDllPath={runtimeDllPath}");
+        }
+
+        public static (byte[] assemblyBytes, string scriptClass, string errorMsg, string notice) CompileStateless(
+            string runtimeDllPath,
+            string code,
+            string defines = null,
+            string defaultUsing = null)
+        {
+            var isBuildCompileSet = CompileSetStore.ReadBuildGuid(runtimeDllPath) != null;
+            var setDefines = CompileSetStore.ReadDefines(runtimeDllPath) ?? "";
+            return CompileStatelessCore(
+                code,
+                defines,
+                defaultUsing,
+                defaultDefines: setDefines,
+                runtimeDllPath: runtimeDllPath,
+                ignoreRequestDefines: isBuildCompileSet,
+                useOnlyRuntimeReferences: isBuildCompileSet);
         }
     }
 }

@@ -45,6 +45,11 @@ namespace Zh1Zh1.CSharpConsole.Service.Commands.Routing
                 else
                 {
                     var request = JsonUtility.FromJson<CommandRequest>(message);
+                    if (await ConsoleHttpService.RejectVersionMismatch(context, request?.packageVersion, ""))
+                    {
+                        return;
+                    }
+
                     response = request == null
                         ? CommandResponseFactory.InvalidRequestBody()
                         : (CommandRouter.Dispatch(request) ?? CommandResponseFactory.SystemError(CommandInvocation.FromRequest(request), "Failed to process command"));

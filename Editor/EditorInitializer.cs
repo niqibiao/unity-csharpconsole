@@ -1,3 +1,4 @@
+using System;
 using Zh1Zh1.CSharpConsole.Editor.Compiler;
 using Zh1Zh1.CSharpConsole.Executor;
 using Zh1Zh1.CSharpConsole.Service;
@@ -19,7 +20,19 @@ namespace Zh1Zh1.CSharpConsole.Editor
 
             ConsoleHttpService.Shutdown();
             var defaultDefines = EditorREPLCompiler.ResolveDefaultDefines();
-            ConsoleHttpService.InitializeForEditor(() => new EditorREPLCompiler(defaultDefines), () => new REPLExecutor(), runtimeDllPath => new RuntimeREPLCompiler(runtimeDllPath));
+            ConsoleHttpService.InitializeForEditor(
+                () => new EditorREPLCompiler(defaultDefines),
+                () => new REPLExecutor(),
+                runtimeDllPath => new RuntimeREPLCompiler(runtimeDllPath),
+                onClearSessionCaches: () =>
+                {
+                    StatelessSeedCache.ClearAll();
+                    SharedMetadataReferenceCache.ClearAndRetireAll();
+                },
+                statelessEditorCompiler: (code, defines, defaultUsing) =>
+                    EditorREPLCompiler.CompileStateless(code, defines, defaultUsing, defaultDefines),
+                statelessRuntimeCompiler: (runtimeDllPath, code, defines, defaultUsing) =>
+                    RuntimeREPLCompiler.CompileStateless(runtimeDllPath, code, defines, defaultUsing));
             ConsoleLog.Info("CSharpConsole initialize finished");
         }
 
@@ -33,7 +46,20 @@ namespace Zh1Zh1.CSharpConsole.Editor
 
             EditorApplication.playModeStateChanged -= OnPlayModeStateChanged;
             EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
+            EditorApplication.quitting -= ConsoleHttpService.Shutdown;
+            EditorApplication.quitting += ConsoleHttpService.Shutdown;
+            AppDomain.CurrentDomain.AssemblyLoad -= OnAssemblyLoaded;
+            AppDomain.CurrentDomain.AssemblyLoad += OnAssemblyLoaded;
             ConsoleHttpService.RegisterRefreshLifecycleCallbacks();
+        }
+
+        private static void OnAssemblyLoaded(object sender, AssemblyLoadEventArgs args)
+        {
+            var loaded = args?.LoadedAssembly;
+            if (loaded != null && !loaded.IsDynamic && !string.IsNullOrEmpty(loaded.Location))
+            {
+                SharedMetadataReferenceCache.NotifyExternalChange();
+            }
         }
 
         private static void OnPlayModeStateChanged(PlayModeStateChange state)

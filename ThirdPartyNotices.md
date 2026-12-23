@@ -19,7 +19,7 @@ The repository does not retain the original `.nupkg` manifests for these assembl
 
 | Dependency | Source | License | Notes |
 | --- | --- | --- | --- |
-| `com.code-philosophy.hybridclr` | <https://github.com/focus-creative-games/hybridclr_unity> | MIT | Used by the sample project as an external Unity package dependency for IL2CPP runtime dynamic assembly loading validation; not bundled under `Packages/com.zh1zh1.csharpconsole` |
+| `com.code-philosophy.hybridclr` | <https://github.com/focus-creative-games/hybridclr_unity> | MIT | Used optionally by consuming projects as an external Unity package dependency for IL2CPP runtime dynamic assembly loading; not bundled under `Packages/com.zh1zh1.csharpconsole` |
 
 ## Upstream references
 

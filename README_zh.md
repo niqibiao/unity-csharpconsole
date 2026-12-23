@@ -5,13 +5,13 @@
 **Unity 交互式 C# REPL — 基于 Roslyn**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Unity](https://img.shields.io/badge/Unity-2022-black.svg?logo=unity)](https://unity.com/)
+[![Unity](https://img.shields.io/badge/Unity-2022.3%20%2F%202023%20%2F%206000-black.svg?logo=unity)](https://unity.com/)
 [![Claude Code](https://img.shields.io/badge/Claude_Code-blueviolet.svg?logo=anthropic)](https://claude.ai/code)
 [![Codex](https://img.shields.io/badge/Codex-black.svg?logo=openai&logoColor=white)](https://github.com/openai/codex)
 [![UPM](https://img.shields.io/badge/UPM-Package-brightgreen.svg)](package.json)
 
 在 Unity Editor 和 Runtime 中即时执行 C# 代码 — 无需等待编译，无需样板代码，<br/>
-完整访问项目运行时状态。**Editor 零配置开箱即用，Development Player 自动启动。**
+完整访问项目运行时状态。**Editor 零配置开箱即用；Development Player 在 Unity 6000.0.31f1+ / 6000.1+ 自动启动（早期版本仅需一行初始化调用）。**
 
 [功能特性](#功能特性) · [安装](#安装) · [快速开始](#快速开始) · [REPL 使用](#repl-使用) · [扩展命令](#扩展命令)
 
@@ -82,6 +82,8 @@ m.mp34  →  m.MultiplyPoint3x4
 
 ## ⚙ 安装
 
+**升级到 2.6：** CLI 和包须同为 2.6.x，并重新构建 Player；补丁版本可以不同。REPL 请求须携带匹配的 `packageVersion`，仍可通过 `/health` 诊断。旧 Editor 在收到 Player 拒绝前可能已改变本地编译状态。升级后请新建会话，不要自动重放提交。
+
 通过 `Packages/manifest.json` 添加：
 
 ```json
@@ -117,9 +119,25 @@ m.mp34  →  m.MultiplyPoint3x4
 
 ### Runtime — 自动启动
 
-Development Player 在第一个场景加载后启动 HTTP 服务，项目脚本无需引用本包。非 Development 的 Player 不包含运行时服务。
+在 **Unity `6000.0.31f1+` 与 `6000.1+`** 上，Development Player 会在首个场景加载后通过 `[RuntimeInitializeOnLoadMethod]` 自动启动 HTTP 服务，项目脚本无需引用本包。非 Development 构建不包含运行时服务。
 
-如需关闭自动启动，在目标平台的 **Scripting Define Symbols** 中添加 `ZH1ZH1_CSC_DISABLE_AUTOSTART`。Development Player 仍可在主线程调用 `Zh1Zh1.CSharpConsole.RuntimeInitializer.ConsoleInitialize()`，以手动启动或提前启动服务。重复调用不会启动多个服务。
+在 **Unity `2022.3.x`、`2023.x`、`6000.0.0f1`–`6000.0.30f1`** 上，受引擎缺陷影响，启动扫描会跳过带有 `DEVELOPMENT_BUILD` 约束的 `.asmdef` 中的 `[RuntimeInitializeOnLoadMethod]`（公开单 [UUM-85476](https://issuetracker.unity3d.com/product/unity/issues/guid/UUM-85476)；官方通过 `UUM-84208` 在 [6000.0.31f1](https://unity.com/releases/editor/whats-new/6000.0.31f1) 与 [6000.1.0f1](https://unity.com/releases/editor/whats-new/6000.1.0f1) 修复，未回移至 `2022.3.x`）。在这些版本中，只需在启动脚本（如 `MonoBehaviour.Awake()`）里通过 `#if DEVELOPMENT_BUILD` 在主线程显式调用 `Zh1Zh1.CSharpConsole.RuntimeInitializer.ConsoleInitialize()`（如使用 asmdef，需引用 `Zh1Zh1.CSharpConsole.Runtime`）：
+
+```csharp
+using UnityEngine;
+
+public class ConsoleBootstrap : MonoBehaviour
+{
+    private void Awake()
+    {
+#if DEVELOPMENT_BUILD
+        Zh1Zh1.CSharpConsole.RuntimeInitializer.ConsoleInitialize();
+#endif
+    }
+}
+```
+
+如需在 `6000.0.31f1+` / `6000.1+` 上关闭自动启动，在目标平台的 **Scripting Define Symbols** 中添加 `ZH1ZH1_CSC_DISABLE_AUTOSTART`。Development Player 仍可在主线程调用 `Zh1Zh1.CSharpConsole.RuntimeInitializer.ConsoleInitialize()`，以手动启动或提前启动服务；重复调用复用现有服务。
 
 内置命令不需要 HybridCLR。在 IL2CPP Player 中执行任意 C# 提交需要 **HybridCLR** 提供 `Assembly.Load` 能力。
 
@@ -156,7 +174,7 @@ python "Editor/ExternalTool~/console-client/csharp_repl.py" \
   --compile-ip 127.0.0.1 --compile-port 14500
 ```
 
-需要 Python 3.7+。Python 依赖（`requests`、`prompt_toolkit`、`Pygments`）在首次启动时自动安装。
+需要 Python 3.7+。Python 依赖（`prompt_toolkit`、`Pygments`、`pyperclip`）在首次启动时自动安装。
 
 ### 编译集对齐
 
@@ -284,12 +302,8 @@ Tab 补全支持命令名和参数名。
 > 39 个 Action 需要 Editor，发到 Runtime 构建会明确报错。其余 23 个在 Runtime 构建中同样应答：`runtime/info`、`scene/hierarchy`、`gameobject/*`、`transform/set`、`component/*`、`screenshot/game_view`、`profiler/start|stop|status`、`session/*`、`command/*`。Runtime 没有 Undo 栈，在那里做的修改无法撤销；`component/get|modify` 在 Runtime 只覆盖工程自己声明的组件——内置组件的状态存在原生属性而非序列化字段里。
 >
 > `prefab/asset_*` 直接编辑磁盘上的资产，无需打开场景。其子物体通过 `asset_hierarchy` 返回的身份选择器（`gid:<guid>:<localFileId>`）定位，而非名称路径。
-
-2.4.0 的场景和 Prefab 层级结果包含 `nodeCount`、`truncated` 和
-`truncationReasons`，分别用 `requested_depth`、`node_limit`（5000 个节点）、
-`depth_limit`（深度 128，根节点为 0）说明截断原因。`depth=-1` 仍保留安全上限。
-组件检查和层级结果返回带命名空间的类型名，例如 `Game.GameEntry`，可直接作为
-后续命令的 `typeName`。
+>
+> 场景和 Prefab 层级结果包含 `nodeCount`、`truncated` 和 `truncationReasons`，分别用 `requested_depth`、`node_limit`（5000 个节点）、`depth_limit`（深度 128，根节点为 0）说明截断原因。`depth=-1` 仍保留安全上限。组件检查和层级结果返回带命名空间的类型名，例如 `Game.ConsoleBootstrap`，可直接作为后续命令的 `typeName`。
 >
 > `editor/test.*` 需要消费项目安装 `com.unity.test-framework`；未安装时命令仍在注册表中，但会返回说明性错误。
 
@@ -303,13 +317,13 @@ Tab 补全支持命令名和参数名。
 
 | 依赖 | 版本 |
 |------|------|
-| Unity | 2022.3+ |
+| Unity | 2022.3 / 2023 / 6000（Unity 6），实测覆盖 2022.3 与 6000.0 |
 | Python | 3.7+（系统 PATH 可访问） |
 | Windows Terminal | 可选（不可用时回退到直接启动 Python） |
 
 ## 🔗 相关项目
 
-- **[unity-cli-plugin](https://github.com/niqibiao/unity-cli-plugin)** — 非交互式 CLI，连接同一 HTTP 服务，面向脚本和自动化场景。
+- **[unity-cli-skill](https://github.com/niqibiao/unity-cli-skill)** — 非交互式 CLI，连接同一 HTTP 服务，面向脚本和自动化场景。
 - **[python-prompt-toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit)** — REPL 交互界面所依赖的 Python 终端 UI 库。
 - **[HybridCLR](https://github.com/focus-creative-games/hybridclr)** — IL2CPP 热更新方案，Runtime 模式下的程序集加载依赖此项目。
 ## 📄 第三方声明

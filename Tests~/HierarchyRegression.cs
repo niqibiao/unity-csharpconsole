@@ -1,4 +1,4 @@
-// Execute in the Editor; validate the JSON files with test_hierarchy_results.py.
+// Execute in the Editor with a saved scene open (not an unsaved untitled scene); validate the JSON files with test_hierarchy_results.py.
 var output = System.IO.Path.GetFullPath("Temp/CSharpConsole/AgentScratch/hierarchy-regression");
 System.IO.Directory.CreateDirectory(output);
 var assembly = typeof(Zh1Zh1.CSharpConsole.Service.Commands.Handlers.CommandHelpers).Assembly;

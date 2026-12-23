@@ -5,16 +5,19 @@ namespace Zh1Zh1.CSharpConsole.Service
     [Serializable]
     internal class EditorREPLRequest
     {
+        public string packageVersion;
         public string content = "";
         public string defines = "";
         public string defaultUsing = "";
         public string uuid = "";
         public bool reset;
+        public bool ephemeral;
     }
 
     [Serializable]
     internal class CompileREPLRequest
     {
+        public string packageVersion;
         public string content = "";
         public string defines = "";
         public string defaultUsing = "";
@@ -23,11 +26,13 @@ namespace Zh1Zh1.CSharpConsole.Service
         public string targetPort = "";
         public string runtimeDllPath = "";
         public bool reset;
+        public bool ephemeral;
     }
 
     [Serializable]
     internal class CompletionRequest
     {
+        public string packageVersion;
         public string uuid = "";
         public string code = "";
         public int cursorPosition;

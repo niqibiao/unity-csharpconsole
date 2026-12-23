@@ -22,6 +22,7 @@ namespace Zh1Zh1.CSharpConsole.Service.Commands.Routing
                 public string argsJson = "";
             }
 
+            public string packageVersion;
             public BatchCommandItem[] commands = Array.Empty<BatchCommandItem>();
             public bool stopOnError;
         }
@@ -69,6 +70,11 @@ namespace Zh1Zh1.CSharpConsole.Service.Commands.Routing
                 else
                 {
                     var request = JsonUtility.FromJson<BatchRequest>(body);
+                    if (await ConsoleHttpService.RejectVersionMismatch(context, request?.packageVersion, ""))
+                    {
+                        return;
+                    }
+
                     batchResponse = request?.commands == null
                         ? CreateErrorResponse("Invalid batch request")
                         : ExecuteBatch(request);

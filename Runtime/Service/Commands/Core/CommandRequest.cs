@@ -20,6 +20,7 @@ namespace Zh1Zh1.CSharpConsole.Service.Commands.Core
             public InvocationCommand command;
         }
 
+        public string packageVersion;
         public InvocationPayload invocation;
     }
 }
